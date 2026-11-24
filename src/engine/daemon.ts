@@ -24,12 +24,17 @@ import {
   computeFactHash,
   computeSimHash64,
 } from "./quality-scorer.js";
+import {
+  ScoutInboxAdapter,
+  type InboxProcessReport,
+} from "./inbox-adapter.js";
 
 export interface MiningDaemonDeps {
   config: MinerConfig;
   adapter: DelphiEvidenceAdapter;
   ledger: SubmissionLedger;
   harvester: MultiSourceHarvester;
+  inboxAdapter?: ScoutInboxAdapter;
   telemetry?: TelemetryLogger;
   log?: (...args: unknown[]) => void;
   fetchFn?: typeof fetch;
@@ -120,6 +125,7 @@ export class EvidenceMiningDaemon {
   private readonly adapter: DelphiEvidenceAdapter;
   private readonly ledger: SubmissionLedger;
   private readonly harvester: MultiSourceHarvester;
+  private readonly inboxAdapter: ScoutInboxAdapter;
   private readonly telemetry: TelemetryLogger;
   private readonly log: (...args: unknown[]) => void;
   private readonly fetchFn?: typeof fetch;
@@ -146,6 +152,54 @@ export class EvidenceMiningDaemon {
     this.log = deps.log ?? console.log;
     this.fetchFn = deps.fetchFn;
     this.sleepFn = deps.sleepFn ?? interruptibleSleep;
+    this.inboxAdapter =
+      deps.inboxAdapter ??
+      new ScoutInboxAdapter({
+        config: this.config,
+        adapter: this.adapter,
+        ledger: this.ledger,
+        telemetry: this.telemetry,
+        httpClient: this.harvester.getHttpClient(),
+        fetchFn: this.fetchFn,
+        log: this.log,
+      });
+  }
+
+  getInboxAdapter(): ScoutInboxAdapter {
+    return this.inboxAdapter;
+  }
+
+  /**
+   * Standalone single-writer inbox ingestion pass: syncs remote history, checks Terms
+   * & global limits, fetches active markets, and drains inbox/pending/*.json atomically.
+   */
+  async processInboxOnce(opts: {
+    maxSubmissions?: number;
+    moveFiles?: boolean;
+  } = {}): Promise<InboxProcessReport> {
+    await this.syncRemoteHistory();
+    const termsCheck = await this.adapter.ensureTermsAccepted();
+    if (!termsCheck.accepted) {
+      throw new Error(termsCheck.message);
+    }
+    const limits = await this.adapter.getLimits();
+    const markets = await this.adapter.fetchCompetitionMarkets();
+    for (const m of markets) {
+      this.ledger.upsertMarket(m);
+    }
+    const requestedMax = opts.maxSubmissions ?? this.config.maxSubmissionsPerCycle;
+    const effectiveMax = Math.min(
+      requestedMax,
+      Math.max(0, limits.submitsLeftThisHour),
+      Math.max(0, limits.dailyCapLeft),
+    );
+    return this.inboxAdapter.processPending({
+      markets,
+      maxSubmissions: effectiveMax,
+      limits,
+      moveFiles: opts.moveFiles ?? true,
+      signal: this.stopController.signal,
+    });
   }
 
   requestStop(): void {
@@ -306,6 +360,10 @@ export class EvidenceMiningDaemon {
     let candidatesSkippedDedup = 0;
     let candidatesSkippedLowSignal = 0;
     let candidatesSkippedLowQuality = 0;
+    let inboxProcessed = 0;
+    let inboxAccepted = 0;
+    let inboxRejected = 0;
+    let inboxDeferred = 0;
     let dlqReplayed = 0;
     let dlqEnqueued = 0;
     let submissionsAttempted = 0;
@@ -396,6 +454,72 @@ export class EvidenceMiningDaemon {
       this.ledger.upsertMarket(m);
     }
 
+    const maxSubsThisCycle = Math.min(
+      this.config.maxSubmissionsPerCycle,
+      Math.max(0, limits.submitsLeftThisHour - dlqReplayed),
+      Math.max(0, limits.dailyCapLeft - dlqReplayed),
+    );
+
+    // 4.5 Single-writer Grok-8x file-based inbox ingestion (inbox/pending/*.json).
+    // Runs before built-in harvesting so breaking scout facts claim slots first while
+    // updating SQLite seen-hashes, stance locks, and per-market slot counts atomically.
+    if (this.config.enableInbox && !this.isStopRequested()) {
+      const inboxReport = await this.inboxAdapter.processPending({
+        markets,
+        maxSubmissions: maxSubsThisCycle,
+        limits: {
+          ...limits,
+          submitsLeftThisHour: Math.max(0, limits.submitsLeftThisHour - dlqReplayed),
+          dailyCapLeft: Math.max(0, limits.dailyCapLeft - dlqReplayed),
+        },
+        signal: this.stopController.signal,
+      });
+
+      inboxProcessed = inboxReport.processed;
+      inboxAccepted = inboxReport.accepted;
+      inboxRejected = inboxReport.rejected;
+      inboxDeferred = inboxReport.deferred;
+      sourcesVerified += inboxReport.sourcesVerified;
+      submissionsAttempted += inboxReport.submissionsAttempted;
+      submissionsSucceeded += inboxReport.submissionsSucceeded;
+      submissionsFailed += inboxReport.submissionsFailed;
+      dlqEnqueued += inboxReport.dlqEnqueued;
+      candidatesSkippedDedup += inboxReport.dedupRejected;
+      candidatesSkippedLowSignal += inboxReport.klRejected;
+      candidatesSkippedLowQuality += inboxReport.qualityRejected;
+
+      if (inboxReport.pendingFound > 0) {
+        this.log(
+          `[inbox] Processed ${inboxReport.processed}/${inboxReport.pendingFound} file(s): accepted=${inboxReport.accepted}, rejected=${inboxReport.rejected}, deferred=${inboxReport.deferred}.`,
+        );
+      }
+
+      for (const item of inboxReport.items) {
+        const outcome: MiningCycleReport["actions"][number]["outcome"] =
+          item.reasonCode === "ACCEPTED_SUBMITTED"
+            ? "inbox_submitted"
+            : item.reasonCode === "ACCEPTED_DRY_RUN"
+              ? "inbox_dry_run_composed"
+              : item.reasonCode === "ACCEPTED_DLQ_ENQUEUED"
+                ? "inbox_dlq_enqueued"
+                : "inbox_rejected";
+        actions.push({
+          marketAddress: item.receipt.marketAddress ?? "inbox",
+          question: item.receipt.marketQuestion ?? item.fileName,
+          outcome,
+          detail: item.detail,
+          reasonCode: item.reasonCode,
+          inboxFile: item.fileName,
+          submissionId: item.receipt.submissionId,
+          klNats: item.receipt.klNats,
+          deltaP: item.receipt.deltaP,
+          qualityScore: item.receipt.qualityScore,
+          direction: item.receipt.direction,
+          links: item.receipt.links,
+        });
+      }
+    }
+
     const eligibility = this.ledger.getEligibilityProgress(this.config.dryRun);
     const existingCountByMarket = new Map<string, number>();
     const activeStanceByMarket = new Map<string, EvidenceDirection | null>();
@@ -462,12 +586,6 @@ export class EvidenceMiningDaemon {
       `[ranker] Fetched ${markets.length} markets; ${finalRanked.length} eligible; evaluating top ${selected.length}.`,
     );
 
-    const maxSubsThisCycle = Math.min(
-      this.config.maxSubmissionsPerCycle,
-      Math.max(0, limits.submitsLeftThisHour - dlqReplayed),
-      Math.max(0, limits.dailyCapLeft - dlqReplayed),
-    );
-
     let marketsEvaluated = 0;
 
     // Pre-harvest top selected markets concurrently (bounded read-only pool) for low-latency cycles
@@ -476,29 +594,34 @@ export class EvidenceMiningDaemon {
       string,
       { rawCount: number; verified: Awaited<ReturnType<MultiSourceHarvester["harvestAndVerify"]>>["verified"] }
     >();
-    const harvestConcurrency = Math.min(4, Math.max(1, selected.length));
-    let cursorIdx = 0;
-    const workers = Array.from({ length: harvestConcurrency }, async () => {
-      while (cursorIdx < selected.length && !this.isStopRequested()) {
-        const idx = cursorIdx;
-        cursorIdx += 1;
-        const target = selected[idx]!;
-        const addr = target.market.address;
-        try {
-          const seenHashes = this.ledger.listSeenEvidenceHashes({
-            marketAddress: addr,
-            includeDryRun: this.config.dryRun,
-          });
-          const res = await this.harvester.harvestAndVerify(target.market, {
-            seenHashes,
-          });
-          prefetchedHarvest.set(addr, res);
-        } catch {
-          prefetchedHarvest.set(addr, { rawCount: 0, verified: [] });
+    if (
+      submissionsSucceeded < maxSubsThisCycle &&
+      !this.adapter.getRateLimiter().isInLongCooldown()
+    ) {
+      const harvestConcurrency = Math.min(4, Math.max(1, selected.length));
+      let cursorIdx = 0;
+      const workers = Array.from({ length: harvestConcurrency }, async () => {
+        while (cursorIdx < selected.length && !this.isStopRequested()) {
+          const idx = cursorIdx;
+          cursorIdx += 1;
+          const target = selected[idx]!;
+          const addr = target.market.address;
+          try {
+            const seenHashes = this.ledger.listSeenEvidenceHashes({
+              marketAddress: addr,
+              includeDryRun: this.config.dryRun,
+            });
+            const res = await this.harvester.harvestAndVerify(target.market, {
+              seenHashes,
+            });
+            prefetchedHarvest.set(addr, res);
+          } catch {
+            prefetchedHarvest.set(addr, { rawCount: 0, verified: [] });
+          }
         }
-      }
-    });
-    await Promise.all(workers);
+      });
+      await Promise.all(workers);
+    }
 
     for (const target of selected) {
       if (this.isStopRequested()) break;
@@ -838,6 +961,10 @@ export class EvidenceMiningDaemon {
       candidatesSkippedDedup,
       candidatesSkippedLowSignal,
       candidatesSkippedLowQuality,
+      inboxProcessed,
+      inboxAccepted,
+      inboxRejected,
+      inboxDeferred,
       dlqReplayed,
       dlqEnqueued,
       submissionsAttempted,
@@ -859,6 +986,10 @@ export class EvidenceMiningDaemon {
     candidatesSkippedDedup: number;
     candidatesSkippedLowSignal: number;
     candidatesSkippedLowQuality: number;
+    inboxProcessed?: number;
+    inboxAccepted?: number;
+    inboxRejected?: number;
+    inboxDeferred?: number;
     dlqReplayed: number;
     dlqEnqueued: number;
     submissionsAttempted: number;
@@ -898,6 +1029,10 @@ export class EvidenceMiningDaemon {
       candidatesSkippedDedup: params.candidatesSkippedDedup,
       candidatesSkippedLowSignal: params.candidatesSkippedLowSignal,
       candidatesSkippedLowQuality: params.candidatesSkippedLowQuality,
+      inboxProcessed: params.inboxProcessed ?? 0,
+      inboxAccepted: params.inboxAccepted ?? 0,
+      inboxRejected: params.inboxRejected ?? 0,
+      inboxDeferred: params.inboxDeferred ?? 0,
       dlqReplayed: params.dlqReplayed,
       dlqEnqueued: params.dlqEnqueued,
       submissionsAttempted: params.submissionsAttempted,

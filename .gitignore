@@ -12,3 +12,7 @@ data/
 .tmp_*
 coverage/
 .DS_Store
+inbox/pending/*.json
+inbox/accepted/*.json
+inbox/rejected/*.json
+inbox/**/*.tmp.*

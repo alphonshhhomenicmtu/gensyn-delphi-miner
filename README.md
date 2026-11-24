@@ -125,6 +125,18 @@ Runs `fixtures/sample-markets.json` against live FRED, Federal Reserve, U.S. Tre
 | `npx tsx src/cli.ts accept-terms` | Fetch `GET /v1/terms` and accept only if `ACCEPT_TERMS` matches exact version |
 | `npx tsx src/cli.ts sync` | Pull full account history via `GET /v1/submissions` into local SQLite ledger |
 | `npx tsx src/cli.ts verify-url <url> --keywords "k1,k2"` | Probe judge-fetchability, quote extraction & SHA-256 on any URL |
+| `npx tsx scripts/ingest-inbox.ts --dry-run --fixture fixtures/sample-markets.json` | Test Grok-8x `inbox/pending/*.json` ingestion end-to-end in dry-run mode (atomic moves to `accepted/`/`rejected/`) |
+| `npx tsx scripts/ingest-inbox.ts --watch 5000` | Poll `inbox/pending/` continuously via single-writer gates |
+| `npx tsx src/cli.ts ingest-inbox --dry-run --fixture fixtures/sample-markets.json` | Equivalent built-in CLI command for single-writer inbox ingestion |
+
+### Grok-8x File-Based Scout Inbox (`inbox/`)
+
+The single-writer daemon automatically polls `inbox/pending/*.json` (`delphi-scout-candidate/1` schema) on every cycle (disable with `--no-inbox` or `ENABLE_INBOX=false`), giving breaking scout discoveries priority while preserving strict single-writer SQLite consistency:
+
+- **Primary URL Policy:** Rejects `x.com`, `twitter.com`, `t.co`, and `reddit.com` as primary URLs (`DISALLOWED_SOCIAL_PRIMARY_URL`) unless paired with a verifiable non-social backing `primaryUrl` (social links remain radar metadata only and never enter `links[]`).
+- **Live Verification & Zero Hallucination:** Re-fetches every primary URL live via `verify-url` (`verifyAndFetchSource`), enforces HTTP 2xx + SHA-256 + judge fetchability, and recomputes KL divergence strictly from the fetched primary source.
+- **Economic & Anti-Dup Gates:** Enforces SimHash64 near-duplicate blocking (`hamming <= 5`) + content SHA-256 + canonical URL + fact hash + semantic dedup against SQLite history, the 3-submission-per-market cap, opposing-stance lock, and calibrated KL thresholds (`>= 0.015` nats in `[0.15, 0.85]` / `>= 0.0375` nats out-of-band).
+- **Atomic File Lifecycle:** Moves every processed file atomically into `inbox/accepted/` or `inbox/rejected/` alongside an atomic `<file>.receipt.json` containing the exact reason code and telemetry metrics. See [inbox/README.md](./inbox/README.md) for full details.
 
 ---
 

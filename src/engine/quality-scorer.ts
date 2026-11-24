@@ -36,6 +36,7 @@ export function computeSimHash64(text: string): string {
   const tokens = text
     .toLowerCase()
     .replace(/https?:\/\/\S+/g, " ")
+    .replace(/\(retrieved\s+[^)]+\)/g, " ")
     .replace(/[^a-z0-9.%$-]+/g, " ")
     .split(/\s+/)
     .filter((w) => w.length >= 2 && !SIMHASH_STOPWORDS.has(w));

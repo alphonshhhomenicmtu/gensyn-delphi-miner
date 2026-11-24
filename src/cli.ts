@@ -11,6 +11,7 @@ import { MultiSourceHarvester } from "./engine/harvester.js";
 import { EvidenceMiningDaemon } from "./engine/daemon.js";
 import { rankMarkets } from "./engine/ranker.js";
 import { verifyAndFetchSource } from "./engine/verifier.js";
+import { getInboxQueueStats } from "./engine/inbox-adapter.js";
 
 function parseArgs(argv: string[]): {
   command: string;
@@ -117,6 +118,7 @@ function collectArenaStatusSnapshot(config: MinerConfig, ledger: SubmissionLedge
   const seenHashesTotal = ledger.getSeenHashCount(true);
   const telemetry = summarizeTelemetry(config.dataDir, 8);
   const anomaliesCount = ledger.getAnomalyCount();
+  const inboxStats = getInboxQueueStats(config.inboxDir);
 
   return {
     checkedAt: new Date().toISOString(),
@@ -144,6 +146,10 @@ function collectArenaStatusSnapshot(config: MinerConfig, ledger: SubmissionLedge
       total: seenHashesTotal,
     },
     deadLetterQueue: dlqStats,
+    inbox: {
+      enabled: config.enableInbox,
+      ...inboxStats,
+    },
     telemetry: {
       totalEvents: telemetry.totalEvents,
       cyclesCompleted: telemetry.cyclesCompleted,
@@ -154,6 +160,8 @@ function collectArenaStatusSnapshot(config: MinerConfig, ledger: SubmissionLedge
       dedupBlocks: telemetry.dedupBlocks,
       dlqEnqueued: telemetry.dlqEnqueued,
       dlqReplayed: telemetry.dlqReplayed,
+      inboxAccepted: telemetry.inboxAccepted,
+      inboxRejected: telemetry.inboxRejected,
       lastEventAt: telemetry.lastEventAt,
     },
     loggedApiAnomalies: anomaliesCount,
@@ -198,6 +206,7 @@ function renderArenaStatusDashboard(
     `USDC.e Payouts   : paid=$${e.totalPaidUsdc.toFixed(2)} | held24h=$${e.totalHeldUsdc.toFixed(2)} | settlementUpTo=$${e.totalSettlementPotentialUsdc.toFixed(2)}`,
     `Ledger Counts    : liveSubs=${e.totalSubmissions} | dryRunSubs=${snapshot.dryRunRecordCount} | seenHashes=${snapshot.seenHashes.live} live (${snapshot.seenHashes.total} total)`,
     `Dead-Letter Q    : pending=${dlq.pending} | retrying=${dlq.retrying} | succeeded=${dlq.succeeded} | exhausted=${dlq.exhausted} | dead=${dlq.dead}`,
+    `Scout Inbox      : enabled=${snapshot.inbox.enabled ? "yes" : "no"} | pending=${snapshot.inbox.pending} | accepted=${snapshot.inbox.accepted} | rejected=${snapshot.inbox.rejected}`,
     `Resilience Stats : retries=${t.httpRetries} | rateLimits429=${t.rateLimitsHit} | circuitTrips=${t.circuitBreakerTrips} | dedupBlocks=${t.dedupBlocks} | anomalies=${snapshot.loggedApiAnomalies}`,
     "----------------------------------------------------------------------",
     "Recent Telemetry Events:",
@@ -221,11 +230,14 @@ async function main(): Promise<void> {
     console.log(`Gensyn Delphi Autonomous Evidence Mining Agent
 
 Commands:
-  dry-run [--fixture <path>] [--max-markets N] [--max-submissions N]
+  dry-run [--fixture <path>] [--max-markets N] [--max-submissions N] [--inbox-dir <path>]
                                                  Run one full mining cycle in DRY_RUN mode (never posts live)
   scan [--fixture <path>]                        Fetch and rank eligible competition markets by LMSR potential
-  daemon [--once]                                Run the 24h autonomous mining supervisor daemon
-  arena-status [--json] [--watch [sec]]          Live health, eligibility, payout, DLQ & telemetry monitor
+  daemon [--once] [--dry-run] [--inbox-dir <path>] [--no-inbox]
+                                                 Run the 24h autonomous mining supervisor daemon (polls inbox/pending/)
+  ingest-inbox [--dry-run] [--fixture <path>] [--inbox-dir <path>] [--max-submissions N] [--watch [ms]] [--no-move]
+                                                 Process Grok-8x scout JSON candidates from inbox/pending/ via single-writer gates
+  arena-status [--json] [--watch [sec]]          Live health, eligibility, payout, DLQ, inbox & telemetry monitor
   status                                         Print compact JSON eligibility & ledger status
   sync                                           Sync account submission history from GET /v1/submissions
   accept-terms                                   Inspect GET /v1/terms and accept ONLY if ACCEPT_TERMS matches version
@@ -290,7 +302,13 @@ Commands:
   if (typeof flags["max-submissions"] === "string") {
     overrides.maxSubmissionsPerCycle = Number(flags["max-submissions"]);
   }
-  if (command === "dry-run") {
+  if (typeof flags["inbox-dir"] === "string") {
+    overrides.inboxDir = flags["inbox-dir"];
+  }
+  if (flags["no-inbox"]) {
+    overrides.enableInbox = false;
+  }
+  if (command === "dry-run" || flags["dry-run"]) {
     overrides.dryRun = true;
   }
 
@@ -395,6 +413,55 @@ Commands:
     if (command === "dry-run") {
       const report = await daemon.runCycle();
       console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+
+    if (command === "ingest-inbox") {
+      const issues = validateLiveConfig(config);
+      if (issues.length > 0) {
+        for (const issue of issues) console.error(`[config error] ${issue}`);
+        process.exit(1);
+      }
+      const moveFiles = !flags["no-move"];
+      const maxSubmissions =
+        typeof flags["max-submissions"] === "string" &&
+        Number.isFinite(Number(flags["max-submissions"]))
+          ? Math.max(1, Number(flags["max-submissions"]))
+          : undefined;
+
+      if (flags.watch) {
+        const intervalMs =
+          typeof flags.watch === "string" && Number.isFinite(Number(flags.watch))
+            ? Math.max(1_000, Number(flags.watch))
+            : 5_000;
+        let stopWatch = false;
+        const onSignal = () => {
+          stopWatch = true;
+          daemon.requestStop();
+        };
+        process.on("SIGINT", onSignal);
+        process.on("SIGTERM", onSignal);
+        console.log(
+          `[inbox] Watching ${config.inboxDir}/pending every ${intervalMs}ms (dryRun=${config.dryRun}, moveFiles=${moveFiles})...`,
+        );
+        while (!stopWatch) {
+          const report = await daemon.processInboxOnce({
+            maxSubmissions,
+            moveFiles,
+          });
+          if (report.pendingFound > 0) {
+            console.log(JSON.stringify(report, null, 2));
+          }
+          if (stopWatch) break;
+          await new Promise((r) => setTimeout(r, intervalMs));
+        }
+      } else {
+        const report = await daemon.processInboxOnce({
+          maxSubmissions,
+          moveFiles,
+        });
+        console.log(JSON.stringify(report, null, 2));
+      }
       return;
     }
 

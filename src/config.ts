@@ -65,6 +65,8 @@ const ConfigSchema = z.object({
   maxConsecutiveCycleErrors: numberFromEnv(20, 3, 200),
   maxBackoffMs: numberFromEnv(600_000, 10_000, 3_600_000),
   enableTelemetry: booleanFromEnv(true),
+  enableInbox: booleanFromEnv(true),
+  inboxDir: z.string().default("./inbox"),
   dataDir: z.string().default("./data"),
   harvesterUserAgent: z
     .string()
@@ -128,6 +130,12 @@ export function loadConfig(
       overrides.maxConsecutiveCycleErrors ?? env.MAX_CONSECUTIVE_CYCLE_ERRORS,
     maxBackoffMs: overrides.maxBackoffMs ?? env.MAX_BACKOFF_MS,
     enableTelemetry: overrides.enableTelemetry ?? env.ENABLE_TELEMETRY,
+    enableInbox: overrides.enableInbox ?? env.ENABLE_INBOX,
+    inboxDir: path.resolve(
+      overrides.inboxDir ??
+        (env.INBOX_DIR ||
+          (overrides.dataDir ? path.join(overrides.dataDir, "inbox") : "./inbox")),
+    ),
     dataDir: path.resolve(overrides.dataDir ?? (env.DATA_DIR || "./data")),
     harvesterUserAgent:
       overrides.harvesterUserAgent ??

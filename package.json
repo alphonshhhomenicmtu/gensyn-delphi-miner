@@ -17,6 +17,9 @@
     "dry-run": "tsx src/cli.ts dry-run --fixture fixtures/sample-markets.json --max-markets 6 --max-submissions 6",
     "scan": "tsx src/cli.ts scan",
     "daemon": "tsx src/cli.ts daemon",
+    "inbox:ingest": "tsx scripts/ingest-inbox.ts",
+    "inbox:dry-run": "tsx scripts/ingest-inbox.ts --dry-run --fixture fixtures/sample-markets.json",
+    "inbox:watch": "tsx scripts/ingest-inbox.ts --watch",
     "status": "tsx src/cli.ts status",
     "arena:status": "tsx src/cli.ts arena-status",
     "arena:launch": "bash scripts/launch-arena.sh"

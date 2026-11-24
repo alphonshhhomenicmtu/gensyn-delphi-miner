@@ -20,6 +20,8 @@ export type TelemetryEventType =
   | "dlq_replayed"
   | "dlq_rescheduled"
   | "dlq_exhausted"
+  | "inbox_accepted"
+  | "inbox_rejected"
   | "daemon_heartbeat"
   | "daemon_backoff"
   | "daemon_stopped";
@@ -41,6 +43,8 @@ export interface TelemetrySummary {
   dedupBlocks: number;
   dlqEnqueued: number;
   dlqReplayed: number;
+  inboxAccepted: number;
+  inboxRejected: number;
   lastEventAt: string | null;
   recentEvents: TelemetryEvent[];
 }
@@ -127,6 +131,8 @@ export function summarizeTelemetry(
     dedupBlocks: 0,
     dlqEnqueued: 0,
     dlqReplayed: 0,
+    inboxAccepted: 0,
+    inboxRejected: 0,
     lastEventAt: null,
     recentEvents: [],
   };
@@ -155,6 +161,8 @@ export function summarizeTelemetry(
       else if (parsed.event === "evidence_dedup_blocked") summary.dedupBlocks += 1;
       else if (parsed.event === "dlq_enqueued") summary.dlqEnqueued += 1;
       else if (parsed.event === "dlq_replayed") summary.dlqReplayed += 1;
+      else if (parsed.event === "inbox_accepted") summary.inboxAccepted += 1;
+      else if (parsed.event === "inbox_rejected") summary.inboxRejected += 1;
 
       tail.push(parsed);
       if (tail.length > recentLimit) tail.shift();

@@ -519,6 +519,7 @@ export async function evaluateAndComposeEvidence(opts: {
   market: CompetitionMarket;
   sources: VerifiedSource[];
   seenHashes?: SeenEvidenceHashRecord[];
+  simhashThreshold?: number;
   fetchFn?: typeof fetch;
 }): Promise<ComposedEvidence | null> {
   if (opts.sources.length === 0) return null;
@@ -688,6 +689,7 @@ export async function evaluateAndComposeEvidence(opts: {
     judgeFetchable: primary.judgeFetchability.fetchable,
     hasAttachment: attachments.length > 0,
     seenHashes: opts.seenHashes ?? [],
+    simhashThreshold: opts.simhashThreshold,
   });
 
   return {

@@ -10,4 +10,5 @@ export * from "./engine/quality-scorer.js";
 export * from "./engine/dedup.js";
 export * from "./engine/harvester.js";
 export * from "./engine/evaluator.js";
+export * from "./engine/inbox-adapter.js";
 export * from "./engine/daemon.js";

@@ -352,6 +352,10 @@ export interface MiningCycleReport {
   candidatesSkippedDedup: number;
   candidatesSkippedLowSignal: number;
   candidatesSkippedLowQuality?: number;
+  inboxProcessed?: number;
+  inboxAccepted?: number;
+  inboxRejected?: number;
+  inboxDeferred?: number;
   dlqReplayed?: number;
   dlqEnqueued?: number;
   submissionsAttempted: number;
@@ -365,6 +369,10 @@ export interface MiningCycleReport {
     outcome:
       | "submitted"
       | "dry_run_composed"
+      | "inbox_submitted"
+      | "inbox_dry_run_composed"
+      | "inbox_rejected"
+      | "inbox_dlq_enqueued"
       | "skipped_entry_state"
       | "skipped_no_sources"
       | "skipped_dedup"
@@ -375,6 +383,8 @@ export interface MiningCycleReport {
       | "dlq_enqueued"
       | "error";
     detail: string;
+    reasonCode?: string;
+    inboxFile?: string;
     submissionId?: string;
     klNats?: number;
     deltaP?: number;
