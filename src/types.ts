@@ -11,8 +11,11 @@ export type SourceCategory =
   | "market_data_source"
   | "official_filing"
   | "central_bank_macro"
+  | "treasury_fiscal"
   | "academic_paper"
   | "onchain_protocol"
+  | "exchange_market"
+  | "prediction_market"
   | "code_release"
   | "primary_news"
   | "public_api";
@@ -82,8 +85,12 @@ export interface ExtractedMetric {
   label: string;
   value: string;
   numericValue?: number;
+  previousValue?: number;
+  delta?: number;
+  deltaPercent?: number;
   unit?: string;
   date?: string;
+  observedAtUtc?: string;
 }
 
 export interface RawHarvestedSource {
@@ -95,6 +102,9 @@ export interface RawHarvestedSource {
   snippet?: string;
   structuredMetrics?: ExtractedMetric[];
   authorityScore?: number;
+  requestMethod?: "GET" | "POST";
+  requestBody?: string;
+  requestHeaders?: Record<string, string>;
 }
 
 export interface JudgeFetchabilityReport {
@@ -105,6 +115,21 @@ export interface JudgeFetchabilityReport {
   isPdf: boolean;
   blockedReason: string | null;
   needsExcerptAndAttachment: boolean;
+}
+
+export interface EvidenceQualityScore {
+  freshnessScore: number;
+  authorityScore: number;
+  numericSpecificityScore: number;
+  verifiabilityScore: number;
+  noveltyScore: number;
+  totalScore: number;
+  isDuplicateHash: boolean;
+  duplicateReason: string | null;
+  simhash64: string;
+  factHash: string;
+  canonicalUrlHash: string;
+  reasons: string[];
 }
 
 export interface VerifiedSource {
@@ -123,11 +148,82 @@ export interface VerifiedSource {
   authorityScore: number;
   relevanceScore: number;
   judgeFetchability: JudgeFetchabilityReport;
+  qualityScore?: EvidenceQualityScore;
   attachmentCandidate: {
     filename: string;
     contentType: string;
     data: Uint8Array;
   } | null;
+}
+
+export interface SeenEvidenceHashRecord {
+  id: string;
+  marketAddress: string;
+  contentSha256: string;
+  canonicalUrlHash: string;
+  factHash: string;
+  simhash64: string;
+  canonicalUrl: string;
+  direction: EvidenceDirection;
+  qualityScore: number;
+  dryRun: boolean;
+  recordedAt: string;
+}
+
+export interface DeadLetterRecord {
+  id: string;
+  idempotencyKey: string;
+  marketAddress: string;
+  remoteSubmissionId: string | null;
+  payloadJson: string;
+  attachmentsJson: string;
+  errorCode: string | null;
+  errorMessage: string;
+  attemptCount: number;
+  maxAttempts: number;
+  nextRetryAt: string;
+  status: "pending" | "retrying" | "succeeded" | "exhausted" | "dead";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DeadLetterStats {
+  pending: number;
+  retrying: number;
+  succeeded: number;
+  exhausted: number;
+  dead: number;
+  total: number;
+}
+
+export interface DaemonHeartbeat {
+  pid: number;
+  agentId: string;
+  dryRun: boolean;
+  startedAt: string;
+  lastHeartbeatAt: string;
+  uptimeSeconds: number;
+  state: "starting" | "running" | "sleeping" | "backoff" | "stopped" | "error";
+  cycleCount: number;
+  consecutiveCycleErrors: number;
+  lastError: string | null;
+  lastCycleSummary: {
+    startedAt: string;
+    finishedAt: string;
+    durationMs: number;
+    marketsFetched: number;
+    marketsEvaluated: number;
+    sourcesVerified: number;
+    submissionsSucceeded: number;
+    submissionsFailed: number;
+    dlqReplayed: number;
+  } | null;
+  dlqPending: number;
+  rateLimiter: {
+    cooldownUntilMs: number;
+    cooldownReason: string | null;
+    consecutiveFailures: number;
+  };
 }
 
 export interface FactFingerprint {
@@ -156,6 +252,8 @@ export interface DedupDecision {
   maxSimilarity: number;
   method:
     | "canonical_url"
+    | "seen_hash"
+    | "simhash_near_duplicate"
     | "fact_fingerprint"
     | "semantic_similarity"
     | "opposing_stance"
@@ -196,6 +294,7 @@ export interface ComposedEvidence {
   verifiedQuotes: Array<{ quote: string; sourceUrl: string }>;
   attachments: ComposedAttachment[];
   evaluation: BeliefEvaluation;
+  qualityScore?: EvidenceQualityScore;
   sources: VerifiedSource[];
   idempotencyKey: string;
 }
@@ -243,6 +342,7 @@ export interface EligibilityProgress {
 export interface MiningCycleReport {
   startedAt: string;
   finishedAt: string;
+  durationMs?: number;
   dryRun: boolean;
   marketsFetched: number;
   marketsEligible: number;
@@ -251,6 +351,9 @@ export interface MiningCycleReport {
   sourcesVerified: number;
   candidatesSkippedDedup: number;
   candidatesSkippedLowSignal: number;
+  candidatesSkippedLowQuality?: number;
+  dlqReplayed?: number;
+  dlqEnqueued?: number;
   submissionsAttempted: number;
   submissionsSucceeded: number;
   submissionsFailed: number;
@@ -267,12 +370,15 @@ export interface MiningCycleReport {
       | "skipped_dedup"
       | "skipped_opposing_stance"
       | "skipped_low_signal"
+      | "skipped_low_quality"
       | "skipped_terms"
+      | "dlq_enqueued"
       | "error";
     detail: string;
     submissionId?: string;
     klNats?: number;
     deltaP?: number;
+    qualityScore?: number;
     direction?: EvidenceDirection;
     links?: string[];
   }>;

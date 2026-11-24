@@ -18,14 +18,60 @@ import type {
   ComposedEvidence,
   RawMarketCard,
 } from "../types.js";
-import { AdaptiveRateLimiter } from "./rate-limiter.js";
+import { AdaptiveRateLimiter, ResilientHttpClient } from "./rate-limiter.js";
 import type { SubmissionLedger } from "../storage/ledger.js";
+import type { TelemetryLogger } from "../observability/telemetry.js";
 
 export interface TermsCheckOutcome {
   accepted: boolean;
   justAccepted: boolean;
   terms: EvidenceTerms;
   message: string;
+}
+
+export interface SubmissionErrorClassification {
+  retryable: boolean;
+  errorCode: string | null;
+  retryAfterMs?: number;
+  message: string;
+}
+
+export function classifySubmissionError(err: unknown): SubmissionErrorClassification {
+  if (err instanceof TermsNotAcceptedError) {
+    return {
+      retryable: false,
+      errorCode: err.code,
+      message: `Terms ${err.terms.version} not accepted (${err.terms.url})`,
+    };
+  }
+  if (err instanceof EvidenceApiError) {
+    const nonRetryableCodes = new Set([
+      "cap_reached",
+      "market_not_found",
+      "invalid_request",
+      "unauthorized",
+      "forbidden",
+      "not_found",
+      "idempotency_conflict",
+      "terms_not_accepted",
+    ]);
+    const retryable =
+      !nonRetryableCodes.has(err.code) &&
+      (err.retryable || err.status === 429 || err.status >= 500);
+    return {
+      retryable,
+      errorCode: err.code,
+      retryAfterMs:
+        err.retryAfterSeconds !== null ? err.retryAfterSeconds * 1000 : undefined,
+      message: err.message,
+    };
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return {
+    retryable: true,
+    errorCode: "network_error",
+    message: msg,
+  };
 }
 
 export function normalizeProbability(value: number): number {
@@ -84,12 +130,45 @@ export function normalizeMarketCard(raw: RawMarketCard): CompetitionMarket {
   };
 }
 
+export function parseRawMarketFeed(rawJsonText: string): CompetitionMarket[] {
+  const parsed = JSON.parse(rawJsonText) as
+    | RawMarketCard[]
+    | { markets?: RawMarketCard[] }
+    | null;
+  const list = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && Array.isArray(parsed.markets)
+      ? parsed.markets
+      : null;
+  if (!list) {
+    throw new Error("Competition markets payload is missing a valid markets array.");
+  }
+
+  const valid: CompetitionMarket[] = [];
+  for (const item of list) {
+    if (
+      !item ||
+      typeof item !== "object" ||
+      typeof item.address !== "string" ||
+      !item.address.trim() ||
+      typeof item.question !== "string" ||
+      !item.question.trim() ||
+      typeof item.evidenceCutoffAt !== "string"
+    ) {
+      continue;
+    }
+    valid.push(normalizeMarketCard(item));
+  }
+  return valid;
+}
+
 export class DelphiEvidenceAdapter {
   private readonly config: MinerConfig;
   private readonly client: EvidenceClient;
   private readonly rateLimiter: AdaptiveRateLimiter;
+  private readonly httpClient: ResilientHttpClient;
   private readonly ledger?: SubmissionLedger;
-  private readonly fetchFn: typeof fetch;
+  private readonly telemetry?: TelemetryLogger;
   private marketsEtag: string | null = null;
   private cachedMarkets: CompetitionMarket[] = [];
 
@@ -97,13 +176,26 @@ export class DelphiEvidenceAdapter {
     config: MinerConfig;
     ledger?: SubmissionLedger;
     rateLimiter?: AdaptiveRateLimiter;
+    httpClient?: ResilientHttpClient;
+    telemetry?: TelemetryLogger;
     fetchFn?: typeof fetch;
     evidenceClient?: EvidenceClient;
   }) {
     this.config = opts.config;
     this.ledger = opts.ledger;
-    this.rateLimiter = opts.rateLimiter ?? new AdaptiveRateLimiter();
-    this.fetchFn = opts.fetchFn ?? ((...args) => fetch(...args));
+    this.telemetry = opts.telemetry;
+    this.rateLimiter =
+      opts.rateLimiter ?? new AdaptiveRateLimiter({ telemetry: opts.telemetry });
+    const baseFetch = opts.fetchFn ?? ((...args) => fetch(...args));
+    this.httpClient =
+      opts.httpClient ??
+      new ResilientHttpClient({
+        fetchFn: baseFetch,
+        maxRetries: 2,
+        baseDelayMs: 350,
+        maxDelayMs: 8_000,
+        telemetry: opts.telemetry,
+      });
     this.client =
       opts.evidenceClient ??
       new EvidenceClient({
@@ -112,7 +204,7 @@ export class DelphiEvidenceAdapter {
         agentId: opts.config.agentId,
         agentHarness: opts.config.agentHarness,
         agentModel: opts.config.agentModel,
-        fetch: this.fetchFn,
+        fetch: baseFetch,
       });
   }
 
@@ -120,14 +212,14 @@ export class DelphiEvidenceAdapter {
     return this.rateLimiter;
   }
 
+  getHttpClient(): ResilientHttpClient {
+    return this.httpClient;
+  }
+
   async fetchCompetitionMarkets(): Promise<CompetitionMarket[]> {
     if (this.config.marketsFixturePath) {
       const content = await fs.readFile(this.config.marketsFixturePath, "utf8");
-      const parsed = JSON.parse(content) as
-        | RawMarketCard[]
-        | { markets: RawMarketCard[] };
-      const list = Array.isArray(parsed) ? parsed : parsed.markets;
-      return list.map(normalizeMarketCard);
+      return parseRawMarketFeed(content);
     }
 
     const url = new URL("/markets.json", this.config.competitionSiteUrl).toString();
@@ -139,7 +231,25 @@ export class DelphiEvidenceAdapter {
       headers["If-None-Match"] = this.marketsEtag;
     }
 
-    const res = await this.fetchFn(url, { headers });
+    let res: Response;
+    try {
+      res = await this.httpClient.fetch(url, {
+        headers,
+        timeoutMs: this.config.harvesterTimeoutMs,
+      });
+    } catch (err) {
+      if (this.cachedMarkets.length > 0) {
+        this.telemetry?.emit("warn", "http_retry", {
+          endpoint: "GET /markets.json",
+          fallback: "cached_markets",
+          count: this.cachedMarkets.length,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return this.cachedMarkets;
+      }
+      throw err;
+    }
+
     if (res.status === 304 && this.cachedMarkets.length > 0) {
       return this.cachedMarkets;
     }
@@ -150,6 +260,9 @@ export class DelphiEvidenceAdapter {
         statusCode: res.status,
         message: `Failed to fetch competition markets from ${url}: ${snippet}`,
       });
+      if (this.cachedMarkets.length > 0 && res.status >= 500) {
+        return this.cachedMarkets;
+      }
       throw new Error(`GET ${url} failed (${res.status}): ${snippet}`);
     }
 
@@ -161,14 +274,24 @@ export class DelphiEvidenceAdapter {
       );
     }
 
+    let normalized: CompetitionMarket[];
+    try {
+      normalized = parseRawMarketFeed(text);
+    } catch (err) {
+      this.ledger?.recordApiAnomaly({
+        endpoint: "GET /markets.json",
+        statusCode: res.status,
+        message: `Corrupted JSON payload from ${url}: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      if (this.cachedMarkets.length > 0) {
+        return this.cachedMarkets;
+      }
+      throw err;
+    }
+
     const etag = res.headers.get("etag");
     if (etag) this.marketsEtag = etag;
-
-    const parsed = JSON.parse(text) as
-      | RawMarketCard[]
-      | { markets: RawMarketCard[] };
-    const list = Array.isArray(parsed) ? parsed : parsed.markets;
-    this.cachedMarkets = list.map(normalizeMarketCard);
+    this.cachedMarkets = normalized;
     return this.cachedMarkets;
   }
 
@@ -245,7 +368,7 @@ export class DelphiEvidenceAdapter {
         canSubmit: remaining > 0,
         reason: remaining > 0 ? undefined : "dry_run_market_cap_reached",
         remainingOnMarket: remaining,
-        judgementPotRemainingBaseUnits: "25000000", // $25.00 simulated pot
+        judgementPotRemainingBaseUnits: "25000000",
         restricted: false,
         rateLimit: { resetAt: new Date(Date.now() + 60_000).toISOString() },
       };
@@ -332,13 +455,19 @@ export class DelphiEvidenceAdapter {
           },
         ],
       };
+      this.telemetry?.emit("info", "submission_sent", {
+        dryRun: true,
+        submissionId: mockSubmission.id,
+        marketAddress: evidence.marketAddress,
+        direction: evidence.direction,
+        qualityScore: evidence.qualityScore?.totalScore ?? null,
+      });
       return {
         data: mockSubmission,
         meta: { requestId: `dry-${evidence.idempotencyKey.slice(0, 8)}` },
       };
     }
 
-    // Build real Blob / File attachments (max 3 files per competition rules).
     const blobs = evidence.attachments.slice(0, 3).map((att) => {
       const bytes = new Uint8Array(att.data.byteLength);
       bytes.set(att.data);
@@ -348,7 +477,7 @@ export class DelphiEvidenceAdapter {
     const result = await this.guardedCall("POST /v1/submissions", () =>
       this.client.submitEvidence({
         note: evidence.note,
-        links: evidence.links,
+        links: evidence.links.slice(0, 3),
         files: blobs.length > 0 ? blobs : undefined,
         marketAddress: evidence.marketAddress,
         idempotencyKey: evidence.idempotencyKey,
@@ -363,6 +492,15 @@ export class DelphiEvidenceAdapter {
         warnings: result.meta.warnings,
       },
     );
+    this.telemetry?.emit("info", "submission_sent", {
+      dryRun: false,
+      submissionId: result.data.id,
+      marketAddress: evidence.marketAddress,
+      direction: evidence.direction,
+      status: result.data.status,
+      requestId: result.meta.requestId ?? null,
+      qualityScore: evidence.qualityScore?.totalScore ?? null,
+    });
 
     return result;
   }
@@ -391,6 +529,13 @@ export class DelphiEvidenceAdapter {
     this.ledger?.updateFromRemoteSubmission(idempotencyKey, res.data, {
       requestId: res.meta.requestId,
       warnings: res.meta.warnings,
+    });
+    this.telemetry?.emit("info", "submission_verdict", {
+      submissionId: res.data.id,
+      status: res.data.status,
+      verdict: res.data.markets[0]?.verdict ?? null,
+      bountyAmount: res.data.markets[0]?.bounty?.amount ?? null,
+      bountyState: res.data.markets[0]?.bounty?.state ?? null,
     });
     return res.data;
   }
@@ -441,12 +586,18 @@ export class DelphiEvidenceAdapter {
             warnings: err.meta.warnings,
             message: err.message,
           });
-          if (err.code === "cap_reached" || err.code === "market_not_found") {
+          if (
+            err.code === "cap_reached" ||
+            err.code === "market_not_found" ||
+            err.code === "invalid_request" ||
+            err.code === "unauthorized" ||
+            err.code === "forbidden"
+          ) {
             return { retryable: false };
           }
-          if (err.code === "rate_limited") {
+          if (err.code === "rate_limited" || err.status === 429) {
             return {
-              retryable: err.retryable,
+              retryable: err.retryable || err.status === 429,
               isRateLimit: true,
               rateLimitName: err.limit,
               retryAfterMs:
@@ -463,7 +614,6 @@ export class DelphiEvidenceAdapter {
                 : undefined,
           };
         }
-        // Network/timeout errors are safe to retry because POST uses Idempotency-Key.
         return { retryable: true };
       },
     );

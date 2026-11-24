@@ -6,6 +6,8 @@ import type {
   ComposedAttachment,
   ComposedEvidence,
   EvidenceDirection,
+  ExtractedMetric,
+  SeenEvidenceHashRecord,
   VerifiedSource,
 } from "../types.js";
 import {
@@ -18,6 +20,7 @@ import {
   containsComplianceViolation,
   verifyQuoteAgainstSource,
 } from "./verifier.js";
+import { scoreEvidenceQuality } from "./quality-scorer.js";
 
 const YES_CUES = [
   "approved", "passed", "confirmed", "launched", "released", "surpassed",
@@ -52,9 +55,11 @@ export interface ThresholdComparison {
 
 /**
  * Detects numeric threshold questions such as:
- *   "Will Ethereum TVL exceed $50 billion?"
+ *   "Will Ethereum TVL exceed $40 billion?"
+ *   "Will Bitcoin spot price trade above $50,000 USD?"
+ *   "Will total U.S. public debt exceed $35 trillion?"
  *   "Will US CPI inflation stay below 3.0%?"
- * and compares directly against verified primary source structured metrics.
+ * and compares directly against the best-matching verified primary source metric.
  */
 export function detectThresholdComparison(
   question: string,
@@ -62,69 +67,99 @@ export function detectThresholdComparison(
 ): ThresholdComparison | null {
   const q = question.toLowerCase();
   const aboveMatch = q.match(
-    /(?:exceed|above|over|top|surpass|at least|greater than|higher than|hit|reach)\s*\$?\s*(\d+(?:\.\d+)?)\s*(%|percent|billion|million|trillion|b|m|t|bps)?/i,
+    /(?:exceed|above|over|top|surpass|at least|greater than|higher than|hit|reach|stay above|remain above|trade above)\s*\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(%|percent|trillion|billion|million|thousand|bps|b|m|t|k)?/i,
   );
   const belowMatch = q.match(
-    /(?:below|under|less than|lower than|drop below|fall below|stay under)\s*\$?\s*(\d+(?:\.\d+)?)\s*(%|percent|billion|million|trillion|b|m|t|bps)?/i,
+    /(?:below|under|less than|lower than|drop below|fall below|stay under|stay below|remain below|trade below)\s*\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(%|percent|trillion|billion|million|thousand|bps|b|m|t|k)?/i,
   );
   const match = aboveMatch ?? belowMatch;
   if (!match) return null;
 
   const operator: "above" | "below" = aboveMatch ? "above" : "below";
-  const rawThreshold = Number(match[1]);
+  const rawThreshold = Number(match[1]!.replace(/,/g, ""));
   if (!Number.isFinite(rawThreshold)) return null;
   const rawUnit = (match[2] ?? "").toLowerCase();
   const thresholdNormalized = normalizeUnitValue(rawThreshold, rawUnit);
+
+  const qTokens = new Set(
+    q.replace(/[^a-z0-9]+/g, " ").split(/\s+/).filter((w) => w.length >= 3),
+  );
+
+  let best: { score: number; comparison: ThresholdComparison } | null = null;
 
   for (const src of sources) {
     for (const metric of src.structuredMetrics) {
       if (metric.numericValue === undefined || !Number.isFinite(metric.numericValue)) {
         continue;
       }
+      // Never compare a prediction-market implied probability (%) against an interest-rate/yield/inflation threshold!
+      const isImpliedProbMetric = /polymarket|implied probability/i.test(metric.label);
+      const qIsAboutProbability = /\b(probability|odds|polymarket|chance)\b/i.test(q);
+      if (isImpliedProbMetric && !qIsAboutProbability) continue;
+
       const metricUnit = (metric.unit ?? "").toLowerCase();
-      // Match compatible units (% with %, USD/billions with USD/billions)
       const qIsPercent = rawUnit === "%" || rawUnit === "percent" || rawUnit === "bps";
       const mIsPercent = metricUnit.includes("%") || metricUnit.includes("percent");
       if (qIsPercent !== mIsPercent) continue;
 
-      const observedNormalized = normalizeUnitValue(
-        metric.numericValue,
-        metric.value.toLowerCase().includes("billion") && metric.numericValue < 1e6
-          ? "billion"
-          : metric.value.toLowerCase().includes("million") && metric.numericValue < 1e4
-            ? "million"
-            : "",
-      );
+      const valLower = metric.value.toLowerCase();
+      const inferredUnit =
+        valLower.includes("trillion") && metric.numericValue < 1e9
+          ? "trillion"
+          : valLower.includes("billion") && metric.numericValue < 1e6
+            ? "billion"
+            : valLower.includes("million") && metric.numericValue < 1e4
+              ? "million"
+              : "";
 
+      const observedNormalized = normalizeUnitValue(metric.numericValue, inferredUnit);
       if (observedNormalized <= 0 && thresholdNormalized > 0) continue;
+
       // Avoid wildly mismatched scales (e.g., comparing $50B against $500)
       const ratio =
         Math.max(observedNormalized, thresholdNormalized) /
         Math.max(1e-9, Math.min(observedNormalized, thresholdNormalized));
       if (ratio > 20) continue;
 
+      const labelTokens = metric.label
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 3);
+      let overlap = 0;
+      for (const tok of new Set(labelTokens)) {
+        if (qTokens.has(tok)) overlap += 1;
+      }
+
       const supportsYes =
         operator === "above"
           ? observedNormalized >= thresholdNormalized
           : observedNormalized <= thresholdNormalized;
 
-      return {
-        operator,
-        threshold: thresholdNormalized,
-        observed: observedNormalized,
-        unit: rawUnit || metric.unit || "",
-        metricLabel: metric.label,
-        supportsYes,
-      };
+      const candidateScore = overlap * 3 + src.authorityScore * 2 + (metric.delta !== undefined ? 0.5 : 0);
+      if (!best || candidateScore > best.score) {
+        best = {
+          score: candidateScore,
+          comparison: {
+            operator,
+            threshold: thresholdNormalized,
+            observed: observedNormalized,
+            unit: rawUnit || metric.unit || "",
+            metricLabel: metric.label,
+            supportsYes,
+          },
+        };
+      }
     }
   }
-  return null;
+  return best?.comparison ?? null;
 }
 
 function normalizeUnitValue(val: number, unit: string): number {
   if (unit === "trillion" || unit === "t") return val * 1e12;
   if (unit === "billion" || unit === "b") return val * 1e9;
   if (unit === "million" || unit === "m") return val * 1e6;
+  if (unit === "thousand" || unit === "k") return val * 1e3;
   return val;
 }
 
@@ -167,11 +202,11 @@ export function evaluateDeterministicBeliefShift(opts: {
   const avgRelevance =
     topSources.reduce((acc, s) => acc + s.relevanceScore, 0) / topSources.length;
 
-  // Check for direct verified numeric threshold comparison first (strongest signal!)
+  // Check for direct verified numeric threshold comparison first (strongest signal)
   const threshold = detectThresholdComparison(opts.market.question, topSources);
 
   let rawLogOddsDelta = 0;
-  let rationaleParts: string[] = [];
+  const rationaleParts: string[] = [];
 
   if (threshold) {
     const margin =
@@ -180,10 +215,9 @@ export function evaluateDeterministicBeliefShift(opts: {
     const magnitude = Math.min(1.6, 0.45 + margin * 1.4) * avgAuthority;
     rawLogOddsDelta = threshold.supportsYes ? magnitude : -magnitude;
     rationaleParts.push(
-      `Primary quantitative reading for ${threshold.metricLabel} (${formatCompactNumber(threshold.observed)}) ${threshold.supportsYes ? "supports YES" : "supports NO"} relative to market threshold (${threshold.operator} ${formatCompactNumber(threshold.threshold)}).`,
+      `Primary quantitative reading for ${threshold.metricLabel} (${formatCompactNumber(threshold.observed, threshold.unit)}) ${threshold.supportsYes ? "supports YES" : "supports NO"} relative to market threshold (${threshold.operator} ${formatCompactNumber(threshold.threshold, threshold.unit)}).`,
     );
   } else {
-    // Lexical + quote directional scoring across top verified sources
     let yesScore = 0;
     let noScore = 0;
     for (const src of topSources) {
@@ -203,12 +237,17 @@ export function evaluateDeterministicBeliefShift(opts: {
     }
     const totalCues = yesScore + noScore;
     const netPolarity = totalCues > 0 ? (yesScore - noScore) / totalCues : 0;
-    // Calibrated shrinkage: avoid extreme overconfidence from cue counting alone
     rawLogOddsDelta =
-      netPolarity * (0.55 + 0.55 * avgRelevance) * avgAuthority * Math.min(1, 0.5 + topSources.length * 0.2);
+      netPolarity *
+      (0.55 + 0.55 * avgRelevance) *
+      avgAuthority *
+      Math.min(1, 0.5 + topSources.length * 0.2);
 
-    // If quantitative metrics exist but directional cues are balanced, keep gentle signal toward freshest primary source polarity
-    if (Math.abs(rawLogOddsDelta) < 0.08 && avgRelevance >= 0.3 && topSources[0]!.structuredMetrics.length > 0) {
+    if (
+      Math.abs(rawLogOddsDelta) < 0.08 &&
+      avgRelevance >= 0.3 &&
+      topSources[0]!.structuredMetrics.length > 0
+    ) {
       const tieDir = priorYes <= 0.5 ? 1 : -1;
       rawLogOddsDelta = tieDir * 0.26 * avgAuthority * Math.max(0.5, avgRelevance);
       rationaleParts.push(
@@ -221,7 +260,6 @@ export function evaluateDeterministicBeliefShift(opts: {
     }
   }
 
-  // Clamp shift conservatively so posterior stays well-calibrated
   const deltaLogOdds = Math.max(-2.2, Math.min(2.2, rawLogOddsDelta));
   const posteriorYes = clampProb(sigmoid(logOdds(priorYes) + deltaLogOdds));
   const deltaP = posteriorYes - priorYes;
@@ -231,7 +269,6 @@ export function evaluateDeterministicBeliefShift(opts: {
 
   const inSweetSpot =
     priorYes >= opts.minYesOdds && priorYes <= opts.maxYesOdds;
-  // Contrarian markets outside sweet-spot band require 2.5x stronger KL divergence!
   const requiredKl = inSweetSpot ? opts.minKlNats : opts.minKlNats * 2.5;
   const meetsThreshold =
     direction !== "NEUTRAL" &&
@@ -266,7 +303,7 @@ export function evaluateDeterministicBeliefShift(opts: {
 /**
  * Optional Pluggable LLM Analyst (OpenAI / Anthropic / OpenRouter / Gemini).
  * Strictly post-validates every URL and every verbatim quote against fetched VerifiedSources
- * so LLM hallucinations can NEVER enter a submission!
+ * so LLM hallucinations can NEVER enter a submission.
  */
 export async function runOptionalLlmAnalyst(opts: {
   config: MinerConfig;
@@ -454,14 +491,34 @@ export function buildDeterministicIdempotencyKey(params: {
   ].join("-");
 }
 
+function formatMetricWithDelta(m: ExtractedMetric): string {
+  const deltaParts: string[] = [];
+  if (m.deltaPercent !== undefined && Number.isFinite(m.deltaPercent)) {
+    const sign = m.deltaPercent >= 0 ? "+" : "";
+    deltaParts.push(`${sign}${m.deltaPercent.toFixed(2)}%`);
+  } else if (m.delta !== undefined && Number.isFinite(m.delta)) {
+    const sign = m.delta >= 0 ? "+" : "";
+    deltaParts.push(`${sign}${m.delta}`);
+  }
+  const timeTag = m.observedAtUtc ?? m.date;
+  const meta = [
+    deltaParts.length > 0 ? `delta ${deltaParts.join(" ")}` : "",
+    timeTag ? `at ${timeTag}` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+  return meta ? `${m.label}: ${m.value} (${meta})` : `${m.label}: ${m.value}`;
+}
+
 /**
  * Evaluates verified sources and composes a concise, zero-hallucination Delphi
- * evidence submission packet (note, canonical links[], optional attachments[]).
+ * evidence submission packet (note, canonical links[], optional attachments[], qualityScore).
  */
 export async function evaluateAndComposeEvidence(opts: {
   config: MinerConfig;
   market: CompetitionMarket;
   sources: VerifiedSource[];
+  seenHashes?: SeenEvidenceHashRecord[];
   fetchFn?: typeof fetch;
 }): Promise<ComposedEvidence | null> {
   if (opts.sources.length === 0) return null;
@@ -484,14 +541,28 @@ export async function evaluateAndComposeEvidence(opts: {
   });
 
   let evaluation = detEval;
-  // When a threshold metric decisively matched one primary source, keep only relevant high-authority sources.
   const thresholdHit = detectThresholdComparison(opts.market.question, topSources);
   const focusedSources = thresholdHit
-    ? topSources.filter(
-        (s) =>
-          s.structuredMetrics.some((m) => m.label === thresholdHit.metricLabel) ||
-          s.relevanceScore >= 0.35,
-      )
+    ? topSources
+        .filter(
+          (s) =>
+            s.structuredMetrics.some((m) => m.label === thresholdHit.metricLabel) ||
+            s.relevanceScore >= 0.35,
+        )
+        .sort((a, b) => {
+          const aHit = a.structuredMetrics.some(
+            (m) => m.label === thresholdHit.metricLabel,
+          )
+            ? 1
+            : 0;
+          const bHit = b.structuredMetrics.some(
+            (m) => m.label === thresholdHit.metricLabel,
+          )
+            ? 1
+            : 0;
+          if (aHit !== bHit) return bHit - aHit;
+          return b.authorityScore - a.authorityScore;
+        })
     : topSources;
   const activeSources = focusedSources.length > 0 ? focusedSources : topSources;
   let selectedUrls = activeSources.map((s) => s.canonicalUrl);
@@ -536,7 +607,6 @@ export async function evaluateAndComposeEvidence(opts: {
     coreFactLine = llmOutput.summaryFact;
   }
 
-  // Fallback / deterministic verified quotes strictly verified against fetched source bodies
   if (verifiedQuotes.length === 0) {
     for (const src of activeSources) {
       for (const q of src.verifiedQuotes) {
@@ -557,7 +627,7 @@ export async function evaluateAndComposeEvidence(opts: {
   if (!coreFactLine) {
     const metricSummary = primary.structuredMetrics
       .slice(0, 2)
-      .map((m) => `${m.label}: ${m.value}${m.date ? ` (${m.date})` : ""}`)
+      .map(formatMetricWithDelta)
       .join("; ");
     coreFactLine = metricSummary
       ? `${primary.title} reports ${metricSummary}.`
@@ -585,7 +655,6 @@ export async function evaluateAndComposeEvidence(opts: {
     return null;
   }
 
-  // Attach verified artifacts ONLY when judge basic fetch might miss dynamic/structured content or PDF
   const attachments: ComposedAttachment[] = [];
   for (const src of activeSources) {
     if (attachments.length >= 3) break;
@@ -604,6 +673,23 @@ export async function evaluateAndComposeEvidence(opts: {
     direction: evaluation.direction,
   });
 
+  const combinedMetrics = activeSources.flatMap((s) => s.structuredMetrics).slice(0, 6);
+  const qualityScore = scoreEvidenceQuality({
+    marketAddress: opts.market.address,
+    noteOrText: note,
+    canonicalUrl: primary.canonicalUrl,
+    contentSha256: primary.contentSha256,
+    publishedAt: primary.publishedAt,
+    fetchedAt: primary.fetchedAt,
+    authorityScore: primary.authorityScore,
+    relevanceScore: primary.relevanceScore,
+    structuredMetrics: combinedMetrics,
+    verifiedQuotes: verifiedQuotes.map((q) => q.quote),
+    judgeFetchable: primary.judgeFetchability.fetchable,
+    hasAttachment: attachments.length > 0,
+    seenHashes: opts.seenHashes ?? [],
+  });
+
   return {
     marketAddress: opts.market.address,
     marketQuestion: opts.market.question,
@@ -614,6 +700,7 @@ export async function evaluateAndComposeEvidence(opts: {
     verifiedQuotes,
     attachments,
     evaluation,
+    qualityScore,
     sources: activeSources,
     idempotencyKey,
   };
@@ -630,7 +717,9 @@ function normalizeIsoDate(raw: string | null): string | null {
   return null;
 }
 
-function formatCompactNumber(n: number): string {
+function formatCompactNumber(n: number, unit = ""): string {
+  if (unit === "%" || unit === "percent") return `${n.toFixed(2)}%`;
+  if (Math.abs(n) >= 1e12) return `$${(n / 1e12).toFixed(2)}T`;
   if (Math.abs(n) >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
   if (Math.abs(n) >= 1e6) return `$${(n / 1e6).toFixed(2)}M`;
   return Number.isInteger(n) ? String(n) : n.toFixed(2);

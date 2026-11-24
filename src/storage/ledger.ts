@@ -4,10 +4,13 @@ import path from "node:path";
 import crypto from "node:crypto";
 import type {
   CompetitionMarket,
+  DeadLetterRecord,
+  DeadLetterStats,
   EligibilityProgress,
   EvidenceDirection,
   ExistingMarketEvidence,
   LedgerSubmissionRecord,
+  SeenEvidenceHashRecord,
   VerifiedSource,
 } from "../types.js";
 import type { Submission } from "@gensyn-ai/gensyn-delphi-sdk";
@@ -18,11 +21,13 @@ const MIN_MARKETS_FOR_PRIZES = 3;
 export class SubmissionLedger {
   private readonly db: DatabaseSync;
   private readonly jsonlPath: string;
+  private readonly seenHashesJsonlPath: string;
 
   constructor(dataDir: string, opts: { inMemory?: boolean } = {}) {
     fs.mkdirSync(dataDir, { recursive: true });
     const dbPath = opts.inMemory ? ":memory:" : path.join(dataDir, "ledger.sqlite");
     this.jsonlPath = path.join(dataDir, "submissions.jsonl");
+    this.seenHashesJsonlPath = path.join(dataDir, "seen-hashes.jsonl");
     this.db = new DatabaseSync(dbPath);
     if (!opts.inMemory) {
       this.db.exec("PRAGMA journal_mode = WAL;");
@@ -91,6 +96,49 @@ export class SubmissionLedger {
         judge_fetchable INTEGER NOT NULL,
         excerpt_text TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS seen_evidence_hashes (
+        id TEXT PRIMARY KEY,
+        market_address TEXT NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        canonical_url_hash TEXT NOT NULL,
+        fact_hash TEXT NOT NULL,
+        simhash64 TEXT NOT NULL,
+        canonical_url TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        quality_score REAL NOT NULL,
+        dry_run INTEGER NOT NULL DEFAULT 0,
+        recorded_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_seen_hashes_market
+        ON seen_evidence_hashes (market_address);
+      CREATE INDEX IF NOT EXISTS idx_seen_hashes_sha
+        ON seen_evidence_hashes (content_sha256);
+      CREATE INDEX IF NOT EXISTS idx_seen_hashes_url
+        ON seen_evidence_hashes (canonical_url_hash);
+      CREATE INDEX IF NOT EXISTS idx_seen_hashes_fact
+        ON seen_evidence_hashes (fact_hash);
+
+      CREATE TABLE IF NOT EXISTS dead_letter_queue (
+        id TEXT PRIMARY KEY,
+        idempotency_key TEXT UNIQUE NOT NULL,
+        market_address TEXT NOT NULL,
+        remote_submission_id TEXT,
+        payload_json TEXT NOT NULL,
+        attachments_json TEXT NOT NULL,
+        error_code TEXT,
+        error_message TEXT NOT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 1,
+        max_attempts INTEGER NOT NULL DEFAULT 5,
+        next_retry_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_dlq_status_retry
+        ON dead_letter_queue (status, next_retry_at);
 
       CREATE TABLE IF NOT EXISTS api_anomalies (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -188,6 +236,293 @@ export class SubmissionLedger {
       );
   }
 
+  /**
+   * Persist seen evidence hashes in both SQLite and append-only JSONL
+   * so exact/near-duplicate evidence is permanently suppressed across restarts.
+   */
+  recordSeenEvidenceHash(params: {
+    marketAddress: string;
+    contentSha256: string;
+    canonicalUrlHash: string;
+    factHash: string;
+    simhash64: string;
+    canonicalUrl: string;
+    direction: EvidenceDirection;
+    qualityScore: number;
+    dryRun: boolean;
+  }): SeenEvidenceHashRecord {
+    const now = new Date().toISOString();
+    const id = `sh_${crypto.randomUUID()}`;
+    const addr = params.marketAddress.toLowerCase();
+    this.db
+      .prepare(
+        `
+      INSERT INTO seen_evidence_hashes (
+        id, market_address, content_sha256, canonical_url_hash, fact_hash,
+        simhash64, canonical_url, direction, quality_score, dry_run, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+      )
+      .run(
+        id,
+        addr,
+        params.contentSha256,
+        params.canonicalUrlHash,
+        params.factHash,
+        params.simhash64,
+        params.canonicalUrl,
+        params.direction,
+        params.qualityScore,
+        params.dryRun ? 1 : 0,
+        now,
+      );
+
+    const record: SeenEvidenceHashRecord = {
+      id,
+      marketAddress: addr,
+      contentSha256: params.contentSha256,
+      canonicalUrlHash: params.canonicalUrlHash,
+      factHash: params.factHash,
+      simhash64: params.simhash64,
+      canonicalUrl: params.canonicalUrl,
+      direction: params.direction,
+      qualityScore: params.qualityScore,
+      dryRun: params.dryRun,
+      recordedAt: now,
+    };
+
+    try {
+      fs.appendFileSync(
+        this.seenHashesJsonlPath,
+        `${JSON.stringify(record)}\n`,
+        "utf8",
+      );
+    } catch {
+      // Best-effort JSONL mirror; SQLite holds authoritative copy.
+    }
+    return record;
+  }
+
+  listSeenEvidenceHashes(opts: {
+    marketAddress?: string;
+    includeDryRun?: boolean;
+  } = {}): SeenEvidenceHashRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts.marketAddress) {
+      clauses.push("market_address = ?");
+      params.push(opts.marketAddress.toLowerCase());
+    }
+    if (!opts.includeDryRun) {
+      clauses.push("dry_run = 0");
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`SELECT * FROM seen_evidence_hashes ${where} ORDER BY recorded_at DESC`)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      id: String(row.id),
+      marketAddress: String(row.market_address),
+      contentSha256: String(row.content_sha256),
+      canonicalUrlHash: String(row.canonical_url_hash),
+      factHash: String(row.fact_hash),
+      simhash64: String(row.simhash64),
+      canonicalUrl: String(row.canonical_url),
+      direction: String(row.direction) as EvidenceDirection,
+      qualityScore: Number(row.quality_score),
+      dryRun: Number(row.dry_run) === 1,
+      recordedAt: String(row.recorded_at),
+    }));
+  }
+
+  getSeenHashCount(includeDryRun = false): number {
+    const where = includeDryRun ? "" : "WHERE dry_run = 0";
+    const row = this.db
+      .prepare(`SELECT COUNT(*) as c FROM seen_evidence_hashes ${where}`)
+      .get() as { c: number };
+    return row.c;
+  }
+
+  /**
+   * Enqueue a retryable submission failure into the persisted Dead-Letter Queue.
+   * Reuses idempotency_key so retries NEVER burn a duplicate per-market slot.
+   */
+  enqueueDeadLetter(params: {
+    idempotencyKey: string;
+    marketAddress: string;
+    remoteSubmissionId?: string | null;
+    payloadJson: string;
+    attachmentsJson: string;
+    errorCode?: string | null;
+    errorMessage: string;
+    maxAttempts?: number;
+    nextRetryAt: string;
+  }): DeadLetterRecord {
+    const now = new Date().toISOString();
+    const addr = params.marketAddress.toLowerCase();
+    const existing = this.db
+      .prepare("SELECT * FROM dead_letter_queue WHERE idempotency_key = ?")
+      .get(params.idempotencyKey) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      const nextAttempt = Number(existing.attempt_count) + 1;
+      const maxAttempts = params.maxAttempts ?? Number(existing.max_attempts);
+      const nextStatus = nextAttempt >= maxAttempts ? "exhausted" : "pending";
+      this.db
+        .prepare(
+          `
+        UPDATE dead_letter_queue SET
+          remote_submission_id = COALESCE(?, remote_submission_id),
+          error_code = ?,
+          error_message = ?,
+          attempt_count = ?,
+          next_retry_at = ?,
+          status = ?,
+          updated_at = ?
+        WHERE idempotency_key = ?
+      `,
+        )
+        .run(
+          params.remoteSubmissionId ?? null,
+          params.errorCode ?? null,
+          params.errorMessage,
+          nextAttempt,
+          params.nextRetryAt,
+          nextStatus,
+          now,
+          params.idempotencyKey,
+        );
+      return this.getDeadLetterByIdempotencyKey(params.idempotencyKey)!;
+    }
+
+    const id = `dlq_${crypto.randomUUID()}`;
+    this.db
+      .prepare(
+        `
+      INSERT INTO dead_letter_queue (
+        id, idempotency_key, market_address, remote_submission_id,
+        payload_json, attachments_json, error_code, error_message,
+        attempt_count, max_attempts, next_retry_at, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'pending', ?, ?)
+    `,
+      )
+      .run(
+        id,
+        params.idempotencyKey,
+        addr,
+        params.remoteSubmissionId ?? null,
+        params.payloadJson,
+        params.attachmentsJson,
+        params.errorCode ?? null,
+        params.errorMessage,
+        params.maxAttempts ?? 5,
+        params.nextRetryAt,
+        now,
+        now,
+      );
+
+    this.appendJsonl({
+      event: "dlq_enqueued",
+      id,
+      idempotencyKey: params.idempotencyKey,
+      marketAddress: addr,
+      errorCode: params.errorCode ?? null,
+      errorMessage: params.errorMessage,
+      nextRetryAt: params.nextRetryAt,
+    });
+    return this.getDeadLetterByIdempotencyKey(params.idempotencyKey)!;
+  }
+
+  getDeadLetterByIdempotencyKey(idempotencyKey: string): DeadLetterRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM dead_letter_queue WHERE idempotency_key = ?")
+      .get(idempotencyKey) as Record<string, unknown> | undefined;
+    return row ? this.mapDeadLetterRow(row) : null;
+  }
+
+  listDueDeadLetters(nowIso = new Date().toISOString(), limit = 5): DeadLetterRecord[] {
+    const rows = this.db
+      .prepare(
+        `
+      SELECT * FROM dead_letter_queue
+      WHERE status = 'pending' AND next_retry_at <= ?
+      ORDER BY next_retry_at ASC
+      LIMIT ?
+    `,
+      )
+      .all(nowIso, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDeadLetterRow(r));
+  }
+
+  markDeadLetterStatus(
+    id: string,
+    status: DeadLetterRecord["status"],
+    opts: {
+      errorMessage?: string;
+      errorCode?: string | null;
+      nextRetryAt?: string;
+      incrementAttempt?: boolean;
+    } = {},
+  ): void {
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare("SELECT attempt_count, max_attempts FROM dead_letter_queue WHERE id = ?")
+      .get(id) as { attempt_count: number; max_attempts: number } | undefined;
+    if (!row) return;
+
+    const nextAttempt = opts.incrementAttempt ? row.attempt_count + 1 : row.attempt_count;
+    const effectiveStatus =
+      status === "pending" && nextAttempt >= row.max_attempts ? "exhausted" : status;
+
+    this.db
+      .prepare(
+        `
+      UPDATE dead_letter_queue SET
+        status = ?,
+        attempt_count = ?,
+        error_code = COALESCE(?, error_code),
+        error_message = COALESCE(?, error_message),
+        next_retry_at = COALESCE(?, next_retry_at),
+        updated_at = ?
+      WHERE id = ?
+    `,
+      )
+      .run(
+        effectiveStatus,
+        nextAttempt,
+        opts.errorCode ?? null,
+        opts.errorMessage ?? null,
+        opts.nextRetryAt ?? null,
+        now,
+        id,
+      );
+  }
+
+  getDeadLetterStats(): DeadLetterStats {
+    const rows = this.db
+      .prepare("SELECT status, COUNT(*) as c FROM dead_letter_queue GROUP BY status")
+      .all() as Array<{ status: string; c: number }>;
+    const stats: DeadLetterStats = {
+      pending: 0,
+      retrying: 0,
+      succeeded: 0,
+      exhausted: 0,
+      dead: 0,
+      total: 0,
+    };
+    for (const r of rows) {
+      const count = Number(r.c);
+      stats.total += count;
+      if (r.status === "pending") stats.pending = count;
+      else if (r.status === "retrying") stats.retrying = count;
+      else if (r.status === "succeeded") stats.succeeded = count;
+      else if (r.status === "exhausted") stats.exhausted = count;
+      else if (r.status === "dead") stats.dead = count;
+    }
+    return stats;
+  }
+
   recordApiAnomaly(entry: {
     endpoint: string;
     statusCode?: number | null;
@@ -213,6 +548,29 @@ export class SubmissionLedger {
         entry.warnings ?? null,
         entry.message,
       );
+  }
+
+  listRecentAnomalies(limit = 5): Array<{
+    recordedAt: string;
+    endpoint: string;
+    statusCode: number | null;
+    errorCode: string | null;
+    requestId: string | null;
+    warnings: string | null;
+    message: string;
+  }> {
+    const rows = this.db
+      .prepare("SELECT * FROM api_anomalies ORDER BY id DESC LIMIT ?")
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      recordedAt: String(r.recorded_at),
+      endpoint: String(r.endpoint),
+      statusCode: r.status_code !== null && r.status_code !== undefined ? Number(r.status_code) : null,
+      errorCode: r.error_code ? String(r.error_code) : null,
+      requestId: r.request_id ? String(r.request_id) : null,
+      warnings: r.warnings ? String(r.warnings) : null,
+      message: String(r.message),
+    }));
   }
 
   /**
@@ -499,6 +857,25 @@ export class SubmissionLedger {
       requestId: row.request_id ? String(row.request_id) : null,
       warnings: row.warnings ? String(row.warnings) : null,
       dryRun: Number(row.dry_run) === 1,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  private mapDeadLetterRow(row: Record<string, unknown>): DeadLetterRecord {
+    return {
+      id: String(row.id),
+      idempotencyKey: String(row.idempotency_key),
+      marketAddress: String(row.market_address),
+      remoteSubmissionId: row.remote_submission_id ? String(row.remote_submission_id) : null,
+      payloadJson: String(row.payload_json),
+      attachmentsJson: String(row.attachments_json),
+      errorCode: row.error_code ? String(row.error_code) : null,
+      errorMessage: String(row.error_message),
+      attemptCount: Number(row.attempt_count),
+      maxAttempts: Number(row.max_attempts),
+      nextRetryAt: String(row.next_retry_at),
+      status: String(row.status) as DeadLetterRecord["status"],
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };

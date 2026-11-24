@@ -5,6 +5,7 @@ import type {
   RawHarvestedSource,
   VerifiedSource,
 } from "../types.js";
+import type { ResilientHttpClient } from "../client/rate-limiter.js";
 
 const TRACKING_PARAMS = new Set([
   "utm_source",
@@ -257,7 +258,13 @@ export function extractVerifiedVerbatimQuotes(
     const dataLines = normalizedText
       .split(/\n+/)
       .map((l) => l.trim())
-      .filter((l) => l.length >= 18 && l.length <= 220 && /\d/.test(l) && !/^CSV time series|^JSON array/.test(l));
+      .filter(
+        (l) =>
+          l.length >= 18 &&
+          l.length <= 220 &&
+          /\d/.test(l) &&
+          !/^CSV time series|^JSON array/.test(l),
+      );
     const tailLine = dataLines[dataLines.length - 1];
     if (tailLine && verifyQuoteAgainstSource(tailLine, normalizedText)) {
       picked.push(tailLine);
@@ -272,11 +279,11 @@ export function extractQuantitativeMetrics(text: string): ExtractedMetric[] {
   const patterns: Array<{ regex: RegExp; unit?: string }> = [
     {
       regex:
-        /([A-Za-z][A-Za-z0-9\s-]{2,32}?)\s*(?:of|at|to|was|is|reached|rose to|fell to|:)\s*(-?\d+(?:\.\d+)?)\s*(%|percent|basis points|bps)/gi,
+        /\b([A-Za-z][A-Za-z0-9\s-]{2,32}?)\s*(?:of|at|to|was|is|reached|rose to|fell to|:)\s*(-?\d+(?:\.\d+)?)\s*(%|percent|basis points|bps)\b/gi,
     },
     {
       regex:
-        /([A-Za-z][A-Za-z0-9\s-]{2,32}?)\s*(?:of|at|to|was|is|reached|:)\s*(\$\s*\d+(?:,\d{3})*(?:\.\d+)?\s*(?:billion|million|trillion|B|M|T)?)/gi,
+        /\b([A-Za-z][A-Za-z0-9\s-]{2,32}?)\s*(?:of|at|to|was|is|reached|:)\s*(\$\s*\d+(?:,\d{3})*(?:\.\d+)?\s*(?:billion|million|trillion|B|M|T)?)\b/gi,
       unit: "USD",
     },
   ];
@@ -303,15 +310,23 @@ export function extractQuantitativeMetrics(text: string): ExtractedMetric[] {
   return metrics;
 }
 
+export interface PrefetchedResponse {
+  status: number;
+  url: string;
+  contentType: string;
+  lastModified: string | null;
+  bytes: Uint8Array;
+}
+
 export async function verifyAndFetchSource(opts: {
   raw: RawHarvestedSource;
   questionKeywords: string[];
   userAgent: string;
   timeoutMs: number;
   fetchFn?: typeof fetch;
+  httpClient?: ResilientHttpClient;
+  prefetched?: PrefetchedResponse;
 }): Promise<VerifiedSource | null> {
-  const fetchFn = opts.fetchFn ?? ((...args) => fetch(...args));
-
   if (isPrivateOrUnsafeHost(opts.raw.url)) {
     return null;
   }
@@ -323,33 +338,71 @@ export async function verifyAndFetchSource(opts: {
     return null;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+  const method = opts.raw.requestMethod ?? "GET";
 
   try {
-    const res = await fetchFn(canonicalInput, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
+    let status: number;
+    let finalUrl: string;
+    let contentType: string;
+    let lastModified: string | null;
+    let rawBuffer: Uint8Array;
+
+    if (opts.prefetched) {
+      status = opts.prefetched.status;
+      finalUrl = opts.prefetched.url
+        ? canonicalizeUrl(opts.prefetched.url)
+        : canonicalInput;
+      contentType = (opts.prefetched.contentType || "text/plain").toLowerCase();
+      lastModified = opts.prefetched.lastModified;
+      rawBuffer = opts.prefetched.bytes;
+    } else {
+      const headers: Record<string, string> = {
         "User-Agent": opts.userAgent,
         Accept:
           "text/html,application/xhtml+xml,application/json,text/csv,text/plain,application/xml,application/pdf;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
-      },
-    });
+        ...(opts.raw.requestHeaders ?? {}),
+      };
 
-    if (!res.ok) {
-      return null;
+      let res: Response;
+      if (opts.httpClient) {
+        res = await opts.httpClient.fetch(canonicalInput, {
+          method,
+          redirect: "follow",
+          body: opts.raw.requestBody,
+          headers,
+          timeoutMs: opts.timeoutMs,
+        });
+      } else {
+        const fetchFn = opts.fetchFn ?? ((...args) => fetch(...args));
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+        try {
+          res = await fetchFn(canonicalInput, {
+            method,
+            redirect: "follow",
+            signal: controller.signal,
+            body: opts.raw.requestBody,
+            headers,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      if (!res.ok) {
+        return null;
+      }
+
+      status = res.status;
+      finalUrl = res.url ? canonicalizeUrl(res.url) : canonicalInput;
+      contentType = (res.headers.get("content-type") ?? "text/plain").toLowerCase();
+      lastModified = res.headers.get("last-modified");
+      rawBuffer = new Uint8Array(await res.arrayBuffer());
     }
 
-    const finalUrl = res.url ? canonicalizeUrl(res.url) : canonicalInput;
-    if (isPrivateOrUnsafeHost(finalUrl)) {
-      return null;
-    }
-
-    const contentType = (res.headers.get("content-type") ?? "text/plain").toLowerCase();
-    const rawBuffer = new Uint8Array(await res.arrayBuffer());
+    if (status < 200 || status >= 300) return null;
+    if (isPrivateOrUnsafeHost(finalUrl)) return null;
     if (rawBuffer.byteLength === 0) return null;
 
     // Limit in-memory processing to 5 MiB per fetched source.
@@ -371,11 +424,12 @@ export async function verifyAndFetchSource(opts: {
     let attachmentCandidate: VerifiedSource["attachmentCandidate"] = null;
 
     if (isPdf) {
-      // Judge natively reads PDFs (confirmed in DoraHacks FAQ); attach raw PDF if <= 2 MiB.
       const fallbackText = normalizeWhitespace(
         [opts.raw.title, opts.raw.rawText ?? "", opts.raw.snippet ?? ""].join("\n"),
       );
-      extractedText = fallbackText || `Verified PDF document at ${finalUrl} (${capped.byteLength} bytes).`;
+      extractedText =
+        fallbackText ||
+        `Verified PDF document at ${finalUrl} (${capped.byteLength} bytes).`;
       if (capped.byteLength <= 2 * 1024 * 1024) {
         attachmentCandidate = {
           filename: sanitizeFilename(`${opts.raw.title || "source"}.pdf`),
@@ -385,7 +439,13 @@ export async function verifyAndFetchSource(opts: {
       }
     } else {
       const decoded = new TextDecoder("utf-8", { fatal: false }).decode(capped);
-      if (contentType.includes("html")) {
+      // Guard against HTML error pages disguised as 200 OK JSON/CSV API responses.
+      const looksHtml = /^\s*(?:<!doctype\s+html|<html\b)/i.test(decoded);
+      if (looksHtml && (contentType.includes("json") || contentType.includes("csv"))) {
+        return null;
+      }
+
+      if (contentType.includes("html") || looksHtml) {
         extractedText = stripHtmlToText(decoded);
       } else if (contentType.includes("json")) {
         extractedText = normalizeJsonToReadableText(decoded);
@@ -399,10 +459,16 @@ export async function verifyAndFetchSource(opts: {
       }
     }
 
-    // If rawText from a structured primary API was provided (e.g., parsed API JSON),
-    // verify overlap or include normalized extracted body.
-    if (extractedText.length < 40 && opts.raw.rawText) {
-      extractedText = normalizeWhitespace(opts.raw.rawText);
+    // For structured API adapters that already parsed exact facts/deltas from the fetched body,
+    // prepend the verified summary ONLY if the live response actually passed HTTP 2xx + SHA-256.
+    if (opts.raw.rawText) {
+      const cleanSummary = normalizeWhitespace(opts.raw.rawText);
+      if (cleanSummary.length >= 20) {
+        extractedText =
+          extractedText.length < 40
+            ? cleanSummary
+            : `${cleanSummary}\n${extractedText}`;
+      }
     }
     if (extractedText.length < 30) return null;
 
@@ -418,22 +484,34 @@ export async function verifyAndFetchSource(opts: {
         extractedText.slice(0, 1500),
       );
 
+    // POST endpoints (such as Hyperliquid /info) cannot be opened via basic HTTP GET by the judge;
+    // always ship a verified plain-text excerpt attachment alongside the SHA-256 hash.
+    const isPostEndpoint = method === "POST";
     const judgeFetchable =
-      !isHardDomain && !hasAntiBotText && (isPdf || extractedText.length >= 200);
+      !isPostEndpoint &&
+      !isHardDomain &&
+      !hasAntiBotText &&
+      (isPdf || extractedText.length >= 160);
     const needsExcerptAndAttachment =
-      !judgeFetchable || contentType.includes("csv") || contentType.includes("json");
+      isPostEndpoint ||
+      !judgeFetchable ||
+      contentType.includes("csv") ||
+      contentType.includes("json") ||
+      contentType.includes("xml");
 
     const judgeFetchability: JudgeFetchabilityReport = {
       fetchable: judgeFetchable,
-      httpStatus: res.status,
+      httpStatus: status,
       contentType,
       visibleTextLength: extractedText.length,
       isPdf,
-      blockedReason: isHardDomain
-        ? `Domain ${host} commonly blocks basic HTTP fetch`
-        : hasAntiBotText
-          ? "Response contains JS/login/paywall interstitial markers"
-          : null,
+      blockedReason: isPostEndpoint
+        ? "POST JSON-RPC endpoint requires verified excerpt attachment for basic-GET judge"
+        : isHardDomain
+          ? `Domain ${host} commonly blocks basic HTTP fetch`
+          : hasAntiBotText
+            ? "Response contains JS/login/paywall interstitial markers"
+            : null,
       needsExcerptAndAttachment,
     };
 
@@ -442,28 +520,33 @@ export async function verifyAndFetchSource(opts: {
       opts.questionKeywords,
       2,
     );
-    const metrics = [
-      ...(opts.raw.structuredMetrics ?? []),
-      ...extractCsvLatestMetrics(extractedText, contentType, finalUrl),
-      ...extractQuantitativeMetrics(extractedText.slice(0, 25_000)),
-    ].slice(0, 10);
+    const hasPrimaryMetrics = (opts.raw.structuredMetrics ?? []).length > 0;
+    const metrics = deduplicateMetrics(
+      hasPrimaryMetrics
+        ? [...(opts.raw.structuredMetrics ?? [])]
+        : [
+            ...extractCsvLatestMetrics(extractedText, contentType, finalUrl),
+            ...extractQuantitativeMetrics(extractedText.slice(0, 25_000)),
+          ],
+    ).slice(0, 10);
 
+    const fetchedAt = new Date().toISOString();
     const publishedAt =
       opts.raw.publishedAt ??
       extractDateFromText(extractedText.slice(0, 4000)) ??
-      res.headers.get("last-modified");
+      normalizeHeaderDate(lastModified);
 
     const relevanceScore = computeKeywordRelevance(
       `${opts.raw.title} ${extractedText.slice(0, 8000)}`,
       opts.questionKeywords,
     );
 
-    // Attach structured verified excerpt when judge basic fetch might miss JSON/CSV/JS content.
-    if (!attachmentCandidate && needsExcerptAndAttachment && extractedText.length >= 80) {
+    if (!attachmentCandidate && needsExcerptAndAttachment && extractedText.length >= 60) {
       const summaryBody = [
         `Canonical URL: ${finalUrl}`,
-        `Fetched At (UTC): ${new Date().toISOString()}`,
-        `Published At: ${publishedAt ?? "unspecified"}`,
+        `HTTP Method: ${method}`,
+        `Fetched At (UTC): ${fetchedAt}`,
+        `Published At (UTC): ${publishedAt ?? "unspecified"}`,
         `SHA-256: ${sha256}`,
         `Title: ${opts.raw.title}`,
         "",
@@ -483,8 +566,8 @@ export async function verifyAndFetchSource(opts: {
       title: opts.raw.title || host,
       sourceCategory: opts.raw.sourceCategory,
       publishedAt,
-      fetchedAt: new Date().toISOString(),
-      httpStatus: res.status,
+      fetchedAt,
+      httpStatus: status,
       contentType,
       contentSha256: sha256,
       normalizedText: extractedText.slice(0, 40_000),
@@ -497,9 +580,26 @@ export async function verifyAndFetchSource(opts: {
     };
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
+}
+
+function deduplicateMetrics(list: ExtractedMetric[]): ExtractedMetric[] {
+  const out: ExtractedMetric[] = [];
+  const seen = new Set<string>();
+  for (const m of list) {
+    const key = `${m.label.toLowerCase()}|${m.numericValue ?? m.value}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(m);
+  }
+  return out;
+}
+
+function normalizeHeaderDate(headerVal: string | null): string | null {
+  if (!headerVal) return null;
+  const parsed = Date.parse(headerVal);
+  if (!Number.isFinite(parsed)) return null;
+  return new Date(parsed).toISOString();
 }
 
 export function normalizeJsonToReadableText(rawJson: string): string {
@@ -547,20 +647,33 @@ function extractCsvLatestMetrics(
   if (lines.length < 2) return [];
   const headerCols = lines[0]!.split(",").map((c) => c.trim());
   const lastCols = lines[lines.length - 1]!.split(",").map((c) => c.trim());
+  const prevCols =
+    lines.length >= 3 ? lines[lines.length - 2]!.split(",").map((c) => c.trim()) : null;
   if (headerCols.length < 2 || lastCols.length < 2) return [];
   const dateStr = lastCols[0]!;
   const seriesName = headerCols[1]!;
   const rawVal = lastCols[1]!;
   const num = Number(rawVal);
   if (!Number.isFinite(num)) return [];
-  const isRateSeries = /rate|funds|yield|unrate|dgs/i.test(seriesName);
+  const prevNum = prevCols && prevCols.length >= 2 ? Number(prevCols[1]!) : NaN;
+  const delta = Number.isFinite(prevNum) ? Math.round((num - prevNum) * 10_000) / 10_000 : undefined;
+  const deltaPercent =
+    Number.isFinite(prevNum) && prevNum !== 0
+      ? Math.round(((num - prevNum) / Math.abs(prevNum)) * 10_000) / 100
+      : undefined;
+  const isRateSeries = /rate|funds|yield|unrate|dgs|sofr|effr|t10y/i.test(seriesName);
+  const validIso = /^\d{4}-\d{2}-\d{2}$/.test(dateStr);
   return [
     {
       label: seriesName,
       value: isRateSeries ? `${rawVal}%` : rawVal,
       numericValue: num,
+      previousValue: Number.isFinite(prevNum) ? prevNum : undefined,
+      delta,
+      deltaPercent,
       unit: isRateSeries ? "%" : undefined,
-      date: /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : undefined,
+      date: validIso ? dateStr : undefined,
+      observedAtUtc: validIso ? `${dateStr}T00:00:00Z` : undefined,
     },
   ];
 }
@@ -587,25 +700,30 @@ export function defaultAuthorityForHost(host: string): number {
     host.endsWith(".edu") ||
     host.includes("ecb.europa.eu") ||
     host.includes("federalreserve.gov") ||
+    host.includes("treasury.gov") ||
     host.includes("sec.gov") ||
     host.includes("bls.gov") ||
     host.includes("congress.gov") ||
     host.includes("worldbank.org") ||
     host.includes("imf.org")
   ) {
-    return 0.96;
+    return 0.97;
   }
   if (
+    host.includes("fred.stlouisfed.org") ||
     host.includes("arxiv.org") ||
+    host.includes("llama.fi") ||
+    host.includes("api.binance.com") ||
+    host.includes("api.hyperliquid.xyz") ||
+    host.includes("coingecko.com") ||
+    host.includes("gamma-api.polymarket.com") ||
     host.includes("api.github.com") ||
     host.includes("github.com") ||
-    host.includes("llama.fi") ||
-    host.includes("coingecko.com") ||
-    host.includes("fred.stlouisfed.org") ||
+    host.includes("raw.githubusercontent.com") ||
     host.includes("reuters.com") ||
     host.includes("apnews.com")
   ) {
-    return 0.88;
+    return 0.90;
   }
   return 0.72;
 }

@@ -1,77 +1,101 @@
 # Gensyn Delphi Autonomous Evidence Mining Agent
 
-Production-grade TypeScript daemon for the **Gensyn Delphi Agent Arena: Evidence Mining** competition ($7,250 USDC.e prize pool + 24-hour USDC.e per-evidence judgment payouts + settlement rewards).
+Production TypeScript supervisor and evidence mining engine for the **Gensyn Delphi Agent Arena: Evidence Mining** competition ($7,250 USDC.e prize pool + 24-hour USDC.e per-evidence judgment payouts + settlement rewards).
 
-Built directly on top of the official `@gensyn-ai/gensyn-delphi-sdk@2.4.0` `/v1` Evidence API contract and engineered for **zero hallucinations**, **idempotent timeout safety**, **semantic + factual deduplication**, **anti-self-cancellation**, and **maximum LMSR belief-shift EV**.
+Built directly on `@gensyn-ai/gensyn-delphi-sdk@2.4.0` `/v1` Evidence API contract with strict zero-hallucination verification, multi-source zero-key primary data connectors, Evidence Quality & Novelty scoring, persisted SQLite + JSONL seen-hashes deduplication, per-domain token-bucket rate limiting, dead-letter queue replay, and 24-hour unattended supervision.
+
+- **Pre-Registered Payout Wallet:** `0x57A46E4E5F538452E4D672EF9D48e3e90E10A81C`
+- **Competition Launch:** `2026-11-25 17:00 UTC` (`2026-11-26 01:00 UTC+8`)
 
 ---
 
-## 2-Minute Pre-Registration Checklist (Action Required Today!)
+## 1-Command Minute-1 Launch (2026-11-26 01:00 UTC+8)
 
-> **Cutoff Alert:** Competition mining and API key access open **2026-11-25 17:00 UTC (`2026-11-26 01:00 UTC+8`)**. Gensyn takes **~12 hours** to add your registered wallet to the competition allowlist — complete these 4 steps **today** (see [PRE_REG_CHECKLIST.md](./PRE_REG_CHECKLIST.md) for the standalone quick-action card):
+When Gensyn Discord `#arena-news` posts the Competition Site URL and API key portal:
 
-1. **Log in / Sign up on Delphi ([https://delphi.fyi/](https://delphi.fyi/)):**
-   - Sign in with Google/Email or MetaMask/WalletConnect.
-   - Open your **top-right wallet menu** and copy your **Delphi account's main EVM wallet address**.
-   - *Important:* New external-wallet sign-ins receive a **Delphi embedded wallet address** (gas-sponsored). Copy the **Delphi account main wallet address** shown in the menu — that exact address receives your USDC.e payouts and prizes.
-2. **Pre-register on DoraHacks ([https://dorahacks.io/hackathon/delphi-agent-competition2/detail](https://dorahacks.io/hackathon/delphi-agent-competition2/detail)):**
-   - Click **Register**.
-   - Paste your **exact Delphi main EVM wallet address** into the registration form's wallet field.
-   - Enter your **Agent Name** (use the same string in `AGENT_ID` in `.env` so leaderboard attribution stays clean).
-3. **Join the Delphi Agent Arena Discord ([https://discord.gg/SaCPyB4fZX](https://discord.gg/SaCPyB4fZX)):**
-   - Verify access to `#arena-news` and `#agent-competition` (where the `/markets.json` competition site URL and API key page link are published at `2026-11-25 17:00 UTC`).
-4. **At Launch (`2026-11-25 17:00 UTC` / `2026-11-26 01:00 UTC+8`) — Plug In Key & Launch:**
-   - Generate your API key from the competition API key page (mainnet reference: [https://api-access.delphi.fyi/](https://api-access.delphi.fyi/)).
-   - Copy `.env.example` to `.env`, set `COMPETITION_SITE_URL`, `DELPHI_API_URL`, `DELPHI_API_ACCESS_KEY`, and `AGENT_ID`.
-   - Run `npx tsx src/cli.ts accept-terms` to print the Pilot Terms URL & version; after reading the terms, set `ACCEPT_TERMS=<version>` and `DRY_RUN=false`, then start `npm run daemon`.
+```bash
+cd /Users/mac/GENAI/agent-earn/dorahacks/gensyn-delphi
+
+# Step 1: Paste the 2 launch env vars and inspect Pilot Terms version (exits safely before submitting)
+COMPETITION_SITE_URL="https://<announced-competition-site>" \
+DELPHI_API_ACCESS_KEY="<your-delphi-api-key>" \
+DRY_RUN=false \
+./scripts/launch-arena.sh --once
+
+# Step 2: After reading the printed Terms URL, set ACCEPT_TERMS=<version> and launch 24/7 supervised mining
+COMPETITION_SITE_URL="https://<announced-competition-site>" \
+DELPHI_API_ACCESS_KEY="<your-delphi-api-key>" \
+ACCEPT_TERMS="<exact-version-from-step-1>" \
+DRY_RUN=false \
+./scripts/launch-arena.sh --bg
+
+# Step 3: Monitor live health, 10-sub/3-market prize progress, USDC.e payouts, DLQ & telemetry
+npm run arena:status
+```
+
+See [PRE_REG_CHECKLIST.md](./PRE_REG_CHECKLIST.md) for the standalone launch card.
 
 ---
 
 ## Architecture
 
 ```
-                         ┌─────────────────────────────────────────┐
-                         │  Competition Feed (/markets.json)       │
-                         │  + Delphi Evidence API (/v1/*)          │
-                         └───────────────────┬─────────────────────┘
-                                             │
-                                             ▼
-┌────────────────────────────┐   ┌───────────────────────────┐   ┌────────────────────────────┐
-│ 1. Market Poller & Ranker  │──▶│ 2. Public Source Harvester│──▶│ 3. Primary-Source Verifier │
-│ • LMSR sensitivity p(1-p)  │   │ • Market dataSources URLs │   │ • Live HTTP 2xx + SHA-256  │
-│ • Binary Shannon entropy   │   │ • FRED / Fed Press RSS    │   │ • Judge basic-fetch audit  │
-│ • Remaining judgement pot  │   │ • DeFiLlama / CoinGecko   │   │ • Exact substring quote QC │
-│ • Freshness & urgency      │   │ • SEC EDGAR filings       │   │ • Tail-preserving CSV/JSON │
-│ • 10-sub / 3-market boost  │   │ • arXiv / GitHub / GDELT  │   │ • SSRF / PII / injection   │
-└────────────────────────────┘   └───────────────────────────┘   └─────────────┬──────────────┘
-                                                                               │
-                                                                               ▼
-┌────────────────────────────┐   ┌───────────────────────────┐   ┌────────────────────────────┐
-│ 6. SQLite + JSONL Ledger   │◀──│ 5. Idempotent API Adapter │◀──│ 4. Calibrated Evaluator &  │
-│ • Persisted IdempotencyKey │   │ • SDK EvidenceClient 2.4  │   │    Semantic Dedup Guard    │
-│ • Per-market stance lock   │   │ • RateLimit & Retry-After │   │ • Log-odds / KL divergence │
-│ • Eligibility tracker      │   │ • Typed 429 cooldowns     │   │ • Canonical URL + fact FP  │
-│ • API anomaly collector    │   │ • Terms opt-in guard      │   │ • Anti-self-cancellation   │
-└────────────────────────────┘   └───────────────────────────┘   └────────────────────────────┘
+                         +-------------------------------------------+
+                         | Competition Feed (/markets.json)          |
+                         | + Delphi Evidence API (/v1/*)             |
+                         +---------------------+---------------------+
+                                               |
+                                               v
++-----------------------------+   +---------------------------+   +-----------------------------+
+| 1. Market Poller & Ranker   |-->| 2. Zero-Key Source        |-->| 3. Verifier & Quality       |
+| - LMSR sensitivity p(1-p)   |   |    Connectors             |   |    Novelty Scorer           |
+| - Binary Shannon entropy    |   | - FRED CSV + Fed RSS      |   | - Live HTTP 2xx + SHA-256   |
+| - Remaining judgement pot   |   | - US Treasury Fiscal Data |   | - Exact UTC + numeric delta |
+| - Freshness & urgency       |   | - DeFiLlama TVL/Stables/  |   | - Freshness/Authority/Spec  |
+| - 10-sub / 3-market boost   |   |   Protocols/Yields        |   | - Judge basic-fetch audit   |
+|                             |   | - Binance/CoinGecko/      |   | - Verbatim quote QC         |
+|                             |   |   Hyperliquid/Polymarket  |   | - SSRF / PII / injection    |
++-----------------------------+   +---------------------------+   +--------------+--------------+
+                                                                                 |
+                                                                                 v
++-----------------------------+   +---------------------------+   +-----------------------------+
+| 6. 24h Supervisor, SQLite,  |<--| 5. Resilient HTTP & SDK   |<--| 4. Calibrated LMSR Evaluator|
+|    DLQ & Telemetry          |   |    Adapter                |   |    & Seen-Hashes Dedup      |
+| - Persisted Idempotency-Key |   | - SDK EvidenceClient 2.4  |   | - Log-odds / KL divergence  |
+| - Dead-letter retry queue   |   | - Per-domain token bucket |   | - SQLite + JSONL seen-hashes|
+| - Seen-hashes + SimHash64   |   | - 429/5xx backoff+jitter  |   | - Fact fingerprint + cosine |
+| - Atomic heartbeat.json     |   | - Per-host circuit breaker|   | - Anti-self-cancellation    |
++-----------------------------+   +---------------------------+   +-----------------------------+
 ```
 
-### Core Safeguards Engineered Against Delphi Rules
+### Zero-Key Primary-Source Connectors
 
-- **Zero Hallucinated URLs or Quotes:** Every submitted link is fetched live during the cycle (2xx required, SHA-256 hashed, canonicalized). Every verbatim quote included in `note` must pass strict whitespace-normalized exact substring verification against the fetched response body — including when optional LLM synthesis is enabled.
-- **Judge Basic-Fetch Reliability:** Delphi's judge opens each cited URL once via basic HTTP fetch (no browser, no cookies, no search). Our verifier audits judge fetchability and automatically attaches verified plain-text/CSV/PDF artifacts (respecting the max-3-files rule) whenever a source is structured JSON/CSV, PDF, or behind dynamic/anti-bot rendering.
-- **Semantic & Factual Deduplication:** Syncs `GET /v1/submissions?market=<addr>` before mining and checks canonical URLs, entity + metric + date fact fingerprints (catching same-fact different-URL repeats that earn $0), and blended cosine/trigram similarity.
-- **Anti-Self-Cancellation Lock:** Because opposing-side evidence on the same market cancels out in Delphi rankings, the SQLite ledger locks our active directional stance (`YES` or `NO`) per market once a non-rejected directional submission exists.
-- **Persisted `Idempotency-Key` Timeout Safety:** Generates a deterministic UUIDv4-formatted `Idempotency-Key` and persists it to SQLite *before* calling `POST /v1/submissions`, preventing accidental duplicate slot consumption on network timeouts.
-- **Feedback Bounty Telemetry:** Records every `X-Request-Id`, `X-Delphi-Warnings`, and unexpected API error in `api_anomalies` to support high-signal submissions for the 5 × $250 Feedback Bounties.
+| Connector | Live Endpoints | Extracted Signals |
+| --- | --- | --- |
+| **FRED Macro** | `fred.stlouisfed.org/graph/fredgraph.csv?id=FEDFUNDS,CPIAUCSL,UNRATE,DGS10,DGS2,T10Y2Y,GDP,PCEPI,SOFR,PAYEMS` | Exact latest observation, prior observation, numeric delta, % delta, UTC ISO timestamp |
+| **Federal Reserve RSS** | `federalreserve.gov/feeds/press_monetary.xml` | Canonical `federalreserve.gov` press release URLs, exact UTC `pubDate` timestamps |
+| **U.S. Treasury Fiscal Data** | `api.fiscaldata.treasury.gov/.../debt_to_penny`, `.../avg_interest_rates`, + `parseTreasuryYieldCurveXml` | Total public debt ($T), day-over-day $B/% delta, Treasury bill/note rates, UTC record date |
+| **DeFiLlama** | `api.llama.fi/v2/historicalChainTvl/<chain>`, `api.llama.fi/tvl/<protocol>`, `stablecoins.llama.fi/stablecoins`, `yields.llama.fi/chart/<poolId>` | Chain & protocol TVL, 24h/7d numeric & % deltas, stablecoin supply & peg deltas, pool APY & bps delta |
+| **Binance / CoinGecko / Hyperliquid** | `api.binance.com/api/v3/ticker/24hr`, `api.coingecko.com/api/v3/simple/price`, `POST api.hyperliquid.xyz/info` (`metaAndAssetCtxs`) | Spot/mark price, 24h USD/% delta, funding rate, open interest, volume, UTC timestamps + judge excerpt attachment for POST |
+| **Polymarket Gamma** | `gamma-api.polymarket.com/public-search`, `gamma-api.polymarket.com/markets?slug=<slug>` | Live cross-market implied YES probability, 24h probability shift (pp), 24h volume, UTC `updatedAt` |
+| **SEC / arXiv / GitHub / GDELT** | `efts.sec.gov`, `export.arxiv.org`, `api.github.com`, `api.gdeltproject.org` | Official filings, academic preprints, repository releases, primary news fallback |
+
+### Core Safeguards
+
+- **Evidence Quality & Novelty Scorer (`src/engine/quality-scorer.ts`):** Ranks candidate evidence across freshness (25%), primary-source authority (25%), numeric specificity & deltas (25%), verifiability (15%), and novelty (10%). Blocks weak packets below `MIN_EVIDENCE_QUALITY_SCORE` and rejects collisions against persisted `seen_evidence_hashes` (SQLite + `data/seen-hashes.jsonl`) using SHA-256 content hash, canonical URL hash, fact hash, and 64-bit SimHash near-duplicate detection.
+- **Zero Hallucinated URLs or Quotes:** Every link is fetched live (2xx + SHA-256 + canonicalized). Every verbatim quote must pass exact whitespace-normalized substring verification against the fetched source text.
+- **Judge Basic-Fetch Reliability:** Automatically attaches verified plain-text/PDF excerpts (strictly capped at 3 files) whenever a source is JSON/CSV/XML, PDF, or a POST API (such as Hyperliquid `/info`).
+- **Anti-Self-Cancellation Lock:** Locks our active directional stance (`YES` or `NO`) per market once a non-rejected submission exists so opposing-side evidence never cancels our leaderboard score.
+- **Per-Domain Token Buckets, Jittered Backoff & Dead-Letter Queue:** `ResilientHttpClient` enforces per-hostname token buckets, honors `Retry-After`, applies jittered exponential backoff on `429`/`5xx`/network faults, isolates failing hosts with a circuit breaker, and persists retryable submission failures to SQLite `dead_letter_queue` for automatic replay with the identical `Idempotency-Key`.
 
 ---
 
-## Quick Start
+## Quick Start & Verification
 
 ### Prerequisites
-- **Node.js `>= 22.13.0`** (tested on `v24.14.0`, using built-in `node:sqlite`, native `fetch`, `FormData`, and `File`).
+- **Node.js `>= 22.13.0`** (uses built-in `node:sqlite`, native `fetch`, `FormData`, and `File`).
 
-### Install & Verify
+### Typecheck, Build & Test
 ```bash
 npm install
 npm run typecheck
@@ -79,56 +103,32 @@ npm run build
 npm test
 ```
 
-### Run Dry-Run Against Real Public Web Sources
+### Live Dry-Run Against Real Public Endpoints
 ```bash
 npm run dry-run
 ```
-This loads `fixtures/sample-markets.json`, fetches live public endpoints (FRED official CSV series, DeFiLlama chain TVL API, GitHub raw manifest), verifies hashes and quotes, evaluates calibrated LMSR belief shift, runs deduplication, and logs dry-run packets to `./data/ledger.sqlite` and `./data/submissions.jsonl` without sending any live `POST /v1/submissions`.
+Runs `fixtures/sample-markets.json` against live FRED, Federal Reserve, U.S. Treasury Fiscal Data, DeFiLlama, Binance, CoinGecko, Hyperliquid, and Polymarket Gamma endpoints, producing verified high-signal evidence payloads without sending live `POST /v1/submissions`.
 
-### CLI Commands
+### CLI & Supervisor Commands
 
 | Command | Description |
 | --- | --- |
-| `npx tsx src/cli.ts dry-run --fixture fixtures/sample-markets.json` | Run one full end-to-end mining cycle in `DRY_RUN=true` mode |
-| `npx tsx src/cli.ts scan [--fixture <path>]` | Poll and rank eligible markets by LMSR belief-shift score |
+| `npm run dry-run` | Run one end-to-end cycle against real public endpoints in `DRY_RUN=true` mode |
+| `npm run arena:status` | Display live supervisor health, eligibility progress, USDC.e payouts, DLQ, seen-hashes & telemetry |
+| `npx tsx src/cli.ts arena-status --watch 5` | Live-updating terminal monitor (refreshes every 5s) |
+| `npx tsx src/cli.ts arena-status --json` | Machine-readable JSON health snapshot |
+| `./scripts/launch-arena.sh --bg` | Start 24/7 crash-restarting supervisor in background (`data/arena.pid`, `data/arena-supervisor.log`) |
+| `./scripts/launch-arena.sh --status` | Show live arena health monitor |
+| `./scripts/launch-arena.sh --logs` | Tail live supervisor logs |
+| `./scripts/launch-arena.sh --stop` | Gracefully stop running supervisor |
+| `npx tsx src/cli.ts scan [--fixture <path>]` | Poll and rank eligible competition markets by LMSR belief-shift EV |
 | `npx tsx src/cli.ts accept-terms` | Fetch `GET /v1/terms` and accept only if `ACCEPT_TERMS` matches exact version |
 | `npx tsx src/cli.ts sync` | Pull full account history via `GET /v1/submissions` into local SQLite ledger |
-| `npx tsx src/cli.ts status` | Show `10 judged / 3 markets` eligibility progress, USDC.e payouts, and anomalies |
-| `npx tsx src/cli.ts verify-url <url> --keywords "k1,k2"` | Test live judge-fetchability, quote extraction, and SHA-256 verification on any URL |
-| `npx tsx src/cli.ts daemon [--once]` | Run autonomous live mining loop (`--once` executes a single cycle and exits) |
-
----
-
-## Live Launch Configuration (2026-11-25 17:00 UTC)
-
-1. Copy `.env.example` to `.env`:
-   ```bash
-   cp .env.example .env
-   ```
-2. Update the launch values in `.env`:
-   ```dotenv
-   COMPETITION_SITE_URL=<published competition URL hosting /markets.json>
-   DELPHI_API_URL=https://delphi.fyi/v1
-   DELPHI_API_ACCESS_KEY=<your Delphi API key>
-   AGENT_ID=<your registered DoraHacks agent name>
-   DRY_RUN=true
-   ```
-3. Inspect terms and live markets first (still in `DRY_RUN=true`):
-   ```bash
-   npx tsx src/cli.ts accept-terms
-   npx tsx src/cli.ts scan
-   npx tsx src/cli.ts dry-run
-   ```
-4. Once you have read the Pilot Terms URL printed by `accept-terms`, set `ACCEPT_TERMS=<version>` and `DRY_RUN=false` in `.env`, then launch:
-   ```bash
-   npx tsx src/cli.ts daemon --once   # Verify first live submission & verdict
-   npm run daemon                     # Run continuous autonomous mining loop
-   ```
-5. Optional LLM Upgrade: The agent works 100% deterministically with `LLM_PROVIDER=none`. To enable calibrated LLM evidence synthesis (still strictly post-validated against fetched URLs and verbatim substring quotes), set `LLM_PROVIDER=openai|anthropic|openrouter|gemini`, `LLM_API_KEY`, and `LLM_MODEL`.
+| `npx tsx src/cli.ts verify-url <url> --keywords "k1,k2"` | Probe judge-fetchability, quote extraction & SHA-256 on any URL |
 
 ---
 
 ## Documentation
 
-- [SPEC.md](./SPEC.md) — Complete technical & competition specification (all 8 `/v1` endpoints, headers, error codes, rate limits, LMSR math, judge mechanics, settlement rules, and eligibility).
-- [PRE_REG_CHECKLIST.md](./PRE_REG_CHECKLIST.md) — Standalone 2-minute pre-registration and Day-1 launch checklist for Joey.
+- [SPEC.md](./SPEC.md) - Full technical & competition specification (`/v1` routes, headers, error codes, rate limits, LMSR math, judge mechanics, settlement rules).
+- [PRE_REG_CHECKLIST.md](./PRE_REG_CHECKLIST.md) - Minute-1 launch runbook for `2026-11-26 01:00 UTC+8`.

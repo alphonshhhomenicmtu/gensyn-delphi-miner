@@ -1,8 +1,12 @@
 #!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadConfig, validateLiveConfig, type MinerConfig } from "./config.js";
 import { SubmissionLedger } from "./storage/ledger.js";
 import { DelphiEvidenceAdapter } from "./client/delphi-adapter.js";
+import { AdaptiveRateLimiter, ResilientHttpClient } from "./client/rate-limiter.js";
+import { TelemetryLogger, readHeartbeat, summarizeTelemetry } from "./observability/telemetry.js";
 import { MultiSourceHarvester } from "./engine/harvester.js";
 import { EvidenceMiningDaemon } from "./engine/daemon.js";
 import { rankMarkets } from "./engine/ranker.js";
@@ -41,19 +45,173 @@ function parseArgs(argv: string[]): {
 function buildRuntime(overrides: Partial<MinerConfig> = {}) {
   const config = loadConfig(overrides);
   const ledger = new SubmissionLedger(config.dataDir);
-  const adapter = new DelphiEvidenceAdapter({ config, ledger });
+  const telemetry = new TelemetryLogger(config.dataDir, {
+    enabled: config.enableTelemetry,
+  });
+  const httpClient = new ResilientHttpClient({
+    maxRetries: 2,
+    baseDelayMs: 250,
+    maxDelayMs: 5_000,
+    telemetry,
+  });
+  const rateLimiter = new AdaptiveRateLimiter({ telemetry });
+  const adapter = new DelphiEvidenceAdapter({
+    config,
+    ledger,
+    rateLimiter,
+    httpClient,
+    telemetry,
+  });
   const harvester = new MultiSourceHarvester({
     userAgent: config.harvesterUserAgent,
     timeoutMs: config.harvesterTimeoutMs,
     maxSourcesPerMarket: config.harvesterMaxSourcesPerMarket,
+    httpClient,
   });
   const daemon = new EvidenceMiningDaemon({
     config,
     adapter,
     ledger,
     harvester,
+    telemetry,
   });
-  return { config, ledger, adapter, harvester, daemon };
+  return { config, ledger, telemetry, adapter, harvester, daemon };
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readSupervisorPid(dataDir: string): number | null {
+  const pidPath = path.join(dataDir, "arena.pid");
+  try {
+    if (!fs.existsSync(pidPath)) return null;
+    const n = Number(fs.readFileSync(pidPath, "utf8").trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectArenaStatusSnapshot(config: MinerConfig, ledger: SubmissionLedger) {
+  const supervisorPid = readSupervisorPid(config.dataDir);
+  const heartbeat = readHeartbeat(config.dataDir);
+  const daemonPid = heartbeat?.pid ?? supervisorPid;
+  const processAlive = daemonPid ? isPidAlive(daemonPid) : false;
+  const heartbeatAgeSec = heartbeat?.lastHeartbeatAt
+    ? Math.max(0, Math.round((Date.now() - Date.parse(heartbeat.lastHeartbeatAt)) / 1000))
+    : null;
+
+  const liveEligibility = ledger.getEligibilityProgress(false);
+  const dryRunSubs = ledger
+    .listSubmissions({ includeDryRun: true })
+    .filter((s) => s.dryRun);
+  const dlqStats = ledger.getDeadLetterStats();
+  const seenHashesLive = ledger.getSeenHashCount(false);
+  const seenHashesTotal = ledger.getSeenHashCount(true);
+  const telemetry = summarizeTelemetry(config.dataDir, 8);
+  const anomaliesCount = ledger.getAnomalyCount();
+
+  return {
+    checkedAt: new Date().toISOString(),
+    agentId: config.agentId,
+    competitionSiteUrl: config.competitionSiteUrl,
+    delphiApiUrl: config.delphiApiUrl,
+    dryRunConfigured: config.dryRun,
+    apiKeyConfigured: config.delphiApiKey.trim().length > 0,
+    termsVersionConfigured: config.acceptTerms ?? null,
+    supervisor: {
+      pid: daemonPid,
+      alive: processAlive,
+      state: processAlive ? heartbeat?.state ?? "running" : heartbeat?.state ?? "stopped",
+      uptimeSeconds: heartbeat?.uptimeSeconds ?? 0,
+      cycleCount: heartbeat?.cycleCount ?? 0,
+      consecutiveCycleErrors: heartbeat?.consecutiveCycleErrors ?? 0,
+      heartbeatAgeSeconds: heartbeatAgeSec,
+      lastError: heartbeat?.lastError ?? null,
+      lastCycleSummary: heartbeat?.lastCycleSummary ?? null,
+    },
+    eligibility: liveEligibility,
+    dryRunRecordCount: dryRunSubs.length,
+    seenHashes: {
+      live: seenHashesLive,
+      total: seenHashesTotal,
+    },
+    deadLetterQueue: dlqStats,
+    telemetry: {
+      totalEvents: telemetry.totalEvents,
+      cyclesCompleted: telemetry.cyclesCompleted,
+      cycleErrors: telemetry.cycleErrors,
+      httpRetries: telemetry.httpRetries,
+      rateLimitsHit: telemetry.rateLimitsHit,
+      circuitBreakerTrips: telemetry.circuitBreakerTrips,
+      dedupBlocks: telemetry.dedupBlocks,
+      dlqEnqueued: telemetry.dlqEnqueued,
+      dlqReplayed: telemetry.dlqReplayed,
+      lastEventAt: telemetry.lastEventAt,
+    },
+    loggedApiAnomalies: anomaliesCount,
+    recentEvents: telemetry.recentEvents.slice(-5),
+  };
+}
+
+function renderArenaStatusDashboard(
+  snapshot: ReturnType<typeof collectArenaStatusSnapshot>,
+): string {
+  const e = snapshot.eligibility;
+  const s = snapshot.supervisor;
+  const dlq = snapshot.deadLetterQueue;
+  const t = snapshot.telemetry;
+
+  const healthTag = s.alive
+    ? s.consecutiveCycleErrors > 0
+      ? "DEGRADED (AUTO-RECOVERING)"
+      : "HEALTHY (ONLINE)"
+    : "OFFLINE";
+
+  const lines: string[] = [
+    "======================================================================",
+    "  GENSYN DELPHI EVIDENCE MINER :: ARENA HEALTH & TELEMETRY MONITOR",
+    "======================================================================",
+    `Checked At (UTC) : ${snapshot.checkedAt}`,
+    `Agent ID         : ${snapshot.agentId}`,
+    `Mode             : ${snapshot.dryRunConfigured ? "DRY_RUN (simulation)" : "LIVE MINING"}`,
+    `API Key Ready    : ${snapshot.apiKeyConfigured ? "YES" : "NO (set DELPHI_API_ACCESS_KEY)"}`,
+    `Terms Version    : ${snapshot.termsVersionConfigured ?? "NOT SET (run accept-terms)"}`,
+    `Competition Feed : ${snapshot.competitionSiteUrl}/markets.json`,
+    `Delphi API       : ${snapshot.delphiApiUrl}`,
+    "----------------------------------------------------------------------",
+    `Supervisor       : ${healthTag} | state=${s.state} | pid=${s.pid ?? "n/a"} | uptime=${s.uptimeSeconds}s`,
+    `Cycles           : completed=${s.cycleCount} | consecutiveErrors=${s.consecutiveCycleErrors} | hbAge=${s.heartbeatAgeSeconds ?? "n/a"}s`,
+    s.lastCycleSummary
+      ? `Last Cycle       : ${s.lastCycleSummary.durationMs}ms | markets=${s.lastCycleSummary.marketsEvaluated}/${s.lastCycleSummary.marketsFetched} | verified=${s.lastCycleSummary.sourcesVerified} | submitted=${s.lastCycleSummary.submissionsSucceeded} | dlqReplayed=${s.lastCycleSummary.dlqReplayed}`
+      : "Last Cycle       : none recorded yet",
+    ...(s.lastError ? [`Last Error       : ${s.lastError}`] : []),
+    "----------------------------------------------------------------------",
+    `Prize Gate       : ${e.qualifiedForPrizes ? "QUALIFIED" : "IN PROGRESS"} (${e.judgedSubmissions}/${e.minJudgedRequired} judged subs across ${e.distinctJudgedMarkets}/${e.minMarketsRequired} markets)`,
+    `USDC.e Payouts   : paid=$${e.totalPaidUsdc.toFixed(2)} | held24h=$${e.totalHeldUsdc.toFixed(2)} | settlementUpTo=$${e.totalSettlementPotentialUsdc.toFixed(2)}`,
+    `Ledger Counts    : liveSubs=${e.totalSubmissions} | dryRunSubs=${snapshot.dryRunRecordCount} | seenHashes=${snapshot.seenHashes.live} live (${snapshot.seenHashes.total} total)`,
+    `Dead-Letter Q    : pending=${dlq.pending} | retrying=${dlq.retrying} | succeeded=${dlq.succeeded} | exhausted=${dlq.exhausted} | dead=${dlq.dead}`,
+    `Resilience Stats : retries=${t.httpRetries} | rateLimits429=${t.rateLimitsHit} | circuitTrips=${t.circuitBreakerTrips} | dedupBlocks=${t.dedupBlocks} | anomalies=${snapshot.loggedApiAnomalies}`,
+    "----------------------------------------------------------------------",
+    "Recent Telemetry Events:",
+  ];
+
+  if (snapshot.recentEvents.length === 0) {
+    lines.push("  (no telemetry events recorded yet)");
+  } else {
+    for (const ev of snapshot.recentEvents) {
+      lines.push(`  [${ev.ts}] ${ev.level.toUpperCase()} ${ev.event} ${JSON.stringify(ev.data)}`);
+    }
+  }
+  lines.push("======================================================================");
+  return lines.join("\n");
 }
 
 async function main(): Promise<void> {
@@ -63,10 +221,12 @@ async function main(): Promise<void> {
     console.log(`Gensyn Delphi Autonomous Evidence Mining Agent
 
 Commands:
-  dry-run [--fixture <path>] [--max-markets N]   Run one full mining cycle in DRY_RUN mode (never posts live)
+  dry-run [--fixture <path>] [--max-markets N] [--max-submissions N]
+                                                 Run one full mining cycle in DRY_RUN mode (never posts live)
   scan [--fixture <path>]                        Fetch and rank eligible competition markets by LMSR potential
-  daemon [--once]                                Run the autonomous mining daemon (requires DRY_RUN=false for live posts)
-  status                                         Print eligibility progress (10 judged / 3 markets), payouts & ledger stats
+  daemon [--once]                                Run the 24h autonomous mining supervisor daemon
+  arena-status [--json] [--watch [sec]]          Live health, eligibility, payout, DLQ & telemetry monitor
+  status                                         Print compact JSON eligibility & ledger status
   sync                                           Sync account submission history from GET /v1/submissions
   accept-terms                                   Inspect GET /v1/terms and accept ONLY if ACCEPT_TERMS matches version
   verify-url <url> [--keywords "k1,k2"]          Run judge-fetchability & primary-source verification probe on a URL
@@ -77,7 +237,7 @@ Commands:
   if (command === "verify-url") {
     const targetUrl = positionals[0];
     if (!targetUrl) {
-      console.error("Usage: verify-url <url> [--keywords \"word1,word2\"]");
+      console.error('Usage: verify-url <url> [--keywords "word1,word2"]');
       process.exit(1);
     }
     const config = loadConfig();
@@ -127,12 +287,45 @@ Commands:
   if (typeof flags["max-markets"] === "string") {
     overrides.maxMarketsPerCycle = Number(flags["max-markets"]);
   }
+  if (typeof flags["max-submissions"] === "string") {
+    overrides.maxSubmissionsPerCycle = Number(flags["max-submissions"]);
+  }
   if (command === "dry-run") {
     overrides.dryRun = true;
   }
 
   const { config, ledger, adapter, daemon } = buildRuntime(overrides);
   try {
+    if (command === "arena-status") {
+      const renderOnce = () => {
+        const snap = collectArenaStatusSnapshot(config, ledger);
+        if (flags.json) {
+          console.log(JSON.stringify(snap, null, 2));
+        } else {
+          console.log(renderArenaStatusDashboard(snap));
+        }
+      };
+
+      if (flags.watch) {
+        const sec =
+          typeof flags.watch === "string" && Number.isFinite(Number(flags.watch))
+            ? Math.max(2, Number(flags.watch))
+            : 5;
+        let stopWatch = false;
+        process.on("SIGINT", () => {
+          stopWatch = true;
+        });
+        while (!stopWatch) {
+          console.clear();
+          renderOnce();
+          await new Promise((r) => setTimeout(r, sec * 1000));
+        }
+      } else {
+        renderOnce();
+      }
+      return;
+    }
+
     if (command === "status") {
       const liveEligibility = ledger.getEligibilityProgress(false);
       const dryRunSubs = ledger.listSubmissions({ includeDryRun: true }).filter((s) => s.dryRun);
@@ -144,6 +337,8 @@ Commands:
             dryRunConfigured: config.dryRun,
             liveEligibility,
             dryRunRecordCount: dryRunSubs.length,
+            seenHashesTotal: ledger.getSeenHashCount(true),
+            deadLetterQueue: ledger.getDeadLetterStats(),
             loggedApiAnomalies: ledger.getAnomalyCount(),
           },
           null,
@@ -162,7 +357,13 @@ Commands:
 
     if (command === "sync") {
       const count = await daemon.syncRemoteHistory();
-      console.log(JSON.stringify({ synced: count, eligibility: ledger.getEligibilityProgress(false) }, null, 2));
+      console.log(
+        JSON.stringify(
+          { synced: count, eligibility: ledger.getEligibilityProgress(false) },
+          null,
+          2,
+        ),
+      );
       return;
     }
 

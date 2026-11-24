@@ -2,9 +2,17 @@ import type {
   DedupDecision,
   EvidenceDirection,
   ExistingMarketEvidence,
+  ExtractedMetric,
   FactFingerprint,
+  SeenEvidenceHashRecord,
 } from "../types.js";
 import { canonicalizeUrl, extractDateFromText } from "./verifier.js";
+import {
+  computeCanonicalUrlHash,
+  computeFactHash,
+  computeSimHash64,
+  hammingDistanceHex64,
+} from "./quality-scorer.js";
 
 const STOPWORDS = new Set([
   "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
@@ -145,6 +153,11 @@ export interface DedupCheckInput {
   activeMarketStance: EvidenceDirection | null;
   similarityThreshold: number;
   blockOpposingStance: boolean;
+  seenHashes?: SeenEvidenceHashRecord[];
+  candidateContentSha256?: string;
+  candidateMetrics?: ExtractedMetric[];
+  candidatePublishedAt?: string | null;
+  simhashThreshold?: number;
   llmEquivalenceJudge?: (
     candidateNote: string,
     existingNote: string,
@@ -152,7 +165,7 @@ export interface DedupCheckInput {
 }
 
 /**
- * Multi-layer Semantic & Factual Deduplication + Anti-Self-Cancellation Guard.
+ * Multi-layer Semantic, Seen-Hash, SimHash & Factual Deduplication + Anti-Self-Cancellation Guard.
  * Enforces two core Delphi competition rules:
  *   1. Opposing evidence on both sides of a market cancels out in the ranking.
  *   2. Restating an already-submitted fact (even via a different URL/quote/language) earns $0.
@@ -175,6 +188,72 @@ export async function checkEvidenceDeduplication(
       maxSimilarity: 0,
       method: "opposing_stance",
     };
+  }
+
+  // Layer 0.5: Persisted SQLite/JSONL seen-hashes ledger (SHA-256, canonical URL hash, fact hash, SimHash64)
+  if (input.seenHashes && input.seenHashes.length > 0) {
+    const candidateUrlHashes = input.candidateLinks.map((u) => ({
+      url: u,
+      hash: computeCanonicalUrlHash(u),
+    }));
+    const candidateFactHash = computeFactHash(
+      input.candidateNote,
+      input.candidateMetrics ?? [],
+      input.candidatePublishedAt ?? null,
+    );
+    const candidateSimhash = computeSimHash64(input.candidateNote);
+    const simhashLimit = input.simhashThreshold ?? 5;
+
+    for (const seen of input.seenHashes) {
+      if (
+        input.candidateContentSha256 &&
+        seen.contentSha256 === input.candidateContentSha256
+      ) {
+        return {
+          isDuplicate: true,
+          isOpposingStance: false,
+          reason: `Persisted seen-hashes ledger matched exact content SHA-256 (${seen.contentSha256.slice(0, 12)}).`,
+          maxSimilarity: 1.0,
+          method: "seen_hash",
+          matchedSubmissionId: seen.id,
+          matchedUrl: seen.canonicalUrl,
+        };
+      }
+      for (const item of candidateUrlHashes) {
+        if (seen.canonicalUrlHash === item.hash) {
+          return {
+            isDuplicate: true,
+            isOpposingStance: false,
+            reason: `Persisted seen-hashes ledger matched canonical URL (${seen.canonicalUrl}).`,
+            maxSimilarity: 1.0,
+            method: "canonical_url",
+            matchedSubmissionId: seen.id,
+            matchedUrl: seen.canonicalUrl,
+          };
+        }
+      }
+      if (seen.factHash === candidateFactHash) {
+        return {
+          isDuplicate: true,
+          isOpposingStance: false,
+          reason: `Persisted seen-hashes ledger matched identical fact hash (${candidateFactHash.slice(0, 12)}).`,
+          maxSimilarity: 0.96,
+          method: "seen_hash",
+          matchedSubmissionId: seen.id,
+        };
+      }
+      const dist = hammingDistanceHex64(candidateSimhash, seen.simhash64);
+      if (dist <= simhashLimit) {
+        return {
+          isDuplicate: true,
+          isOpposingStance: false,
+          reason: `Persisted seen-hashes SimHash64 near-duplicate detected (hamming=${dist} <= ${simhashLimit}).`,
+          maxSimilarity: Math.round((1 - dist / 64) * 1000) / 1000,
+          method: "simhash_near_duplicate",
+          matchedSubmissionId: seen.id,
+        };
+      }
+    }
   }
 
   const candFp = buildFactFingerprint(input.candidateNote, input.candidateLinks);

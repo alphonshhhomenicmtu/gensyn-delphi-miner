@@ -1,6 +1,6 @@
 {
   "name": "gensyn-delphi-evidence-miner",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Autonomous, zero-hallucination Evidence Mining agent for the Gensyn Delphi Agent Arena competition.",
   "type": "module",
   "main": "./dist/index.js",
@@ -14,10 +14,12 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "dev": "tsx src/cli.ts",
-    "dry-run": "tsx src/cli.ts dry-run --fixture fixtures/sample-markets.json --live-sources",
+    "dry-run": "tsx src/cli.ts dry-run --fixture fixtures/sample-markets.json --max-markets 6 --max-submissions 6",
     "scan": "tsx src/cli.ts scan",
     "daemon": "tsx src/cli.ts daemon",
-    "status": "tsx src/cli.ts status"
+    "status": "tsx src/cli.ts status",
+    "arena:status": "tsx src/cli.ts arena-status",
+    "arena:launch": "bash scripts/launch-arena.sh"
   },
   "dependencies": {
     "@gensyn-ai/gensyn-delphi-sdk": "^2.4.0",
