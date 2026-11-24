@@ -26,11 +26,16 @@ import { extractQuestionKeywords } from "./harvester.js";
 import {
   canonicalizeUrl,
   containsComplianceViolation,
+  detectJudgeSteeringViolation,
+  detectNonFactualOrNoChangeClaim,
   isPrivateOrUnsafeHost,
   verifyAndFetchSource,
   verifyQuoteAgainstSource,
 } from "./verifier.js";
-import { evaluateAndComposeEvidence } from "./evaluator.js";
+import {
+  buildDeterministicIdempotencyKey,
+  evaluateAndComposeEvidence,
+} from "./evaluator.js";
 import { checkEvidenceDeduplication } from "./dedup.js";
 import {
   computeCanonicalUrlHash,
@@ -42,6 +47,20 @@ export const INBOX_SCHEMA_VERSION = "delphi-scout-candidate/1" as const;
 export const INBOX_SIMHASH_MAX_HAMMING = 5;
 export const INBOX_CUTOFF_BUFFER_MS = 15 * 60_000;
 export const INBOX_MAX_SLOTS_PER_MARKET = 3;
+export const MAX_SCOUT_SNIPPET_CHARS = 600;
+export const MIN_SCOUT_SNIPPET_CHARS = 25;
+export const MAX_SCOUT_SNIPPET_SENTENCES = 4;
+export const MAX_SCOUT_WHY_CHARS = 600;
+export const MAX_OUTGOING_NOTE_CHARS = 1200;
+export const MAX_SUBMISSION_TOTAL_ITEMS = 3;
+
+export const DISALLOWED_PREDICTION_MARKET_HOSTS = [
+  "polymarket.com",
+  "kalshi.com",
+  "metaculus.com",
+  "manifold.markets",
+  "predictit.org",
+] as const;
 
 const ALLOWED_SOURCE_CATEGORIES: [SourceCategory, ...SourceCategory[]] = [
   "market_data_source",
@@ -170,6 +189,9 @@ export type InboxRejectionCode =
   | "INVALID_JSON"
   | "SCHEMA_VALIDATION_FAILED"
   | "COMPLIANCE_VIOLATION"
+  | "JUDGE_STEERING_VIOLATION"
+  | "FACTUAL_CONCISENESS_VIOLATION"
+  | "DISALLOWED_PREDICTION_MARKET_SOURCE"
   | "DISALLOWED_SOCIAL_PRIMARY_URL"
   | "UNSAFE_OR_PRIVATE_URL"
   | "MARKET_NOT_FOUND"
@@ -334,6 +356,180 @@ export function isDisallowedSocialPrimaryUrl(rawUrl: string): boolean {
   } catch {
     return true;
   }
+}
+
+export function isPredictionMarketUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    return DISALLOWED_PREDICTION_MARKET_HOSTS.some(
+      (pmHost) => host === pmHost || host.endsWith(`.${pmHost}`),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export type NonSteeringConcisenessResult =
+  | { ok: true }
+  | {
+      ok: false;
+      reasonCode:
+        | "JUDGE_STEERING_VIOLATION"
+        | "FACTUAL_CONCISENESS_VIOLATION"
+        | "DISALLOWED_PREDICTION_MARKET_SOURCE";
+      detail: string;
+    };
+
+/**
+ * Enforces Gensyn Delphi sponsor integrity & quality rules:
+ * 1. Zero judge-steering / verdict-directing / probability-prescribing language.
+ * 2. Concise single-fact discipline (rejects bloated multi-paragraph dumps and
+ *    zero-information 'nothing changed' / already-priced boilerplate).
+ * 3. Rejects other prediction-market odds as primary evidence unless the market
+ *    question itself is explicitly about that prediction market.
+ */
+export function checkCandidateNonSteeringAndConciseness(opts: {
+  candidate: ScoutInboxCandidate;
+  effectivePrimaryUrl: string;
+  additionalUrls?: string[];
+  marketQuestion?: string;
+}): NonSteeringConcisenessResult {
+  const { candidate, effectivePrimaryUrl } = opts;
+  const additionalUrls = opts.additionalUrls ?? [];
+  const question = opts.marketQuestion ?? candidate.marketQuestion;
+
+  // 1. Strict anti-steering check across all scout-authored text fields
+  const fieldsToScan: Array<[string, string | undefined]> = [
+    ["whyHighKl", candidate.whyHighKl],
+    ["source.title", candidate.source.title],
+    ["source.snippet", candidate.source.snippet],
+    ["source.rawText", candidate.source.rawText],
+  ];
+  for (const metric of candidate.source.structuredMetrics ?? []) {
+    fieldsToScan.push([`metric.${metric.label}`, `${metric.label}: ${metric.value}`]);
+  }
+
+  for (const [fieldName, text] of fieldsToScan) {
+    if (!text) continue;
+    const steeringHit = detectJudgeSteeringViolation(text);
+    if (steeringHit) {
+      return {
+        ok: false,
+        reasonCode: "JUDGE_STEERING_VIOLATION",
+        detail: `${fieldName}: ${steeringHit}`,
+      };
+    }
+  }
+
+  // 2. Reject other prediction-market odds as primary evidence (pays $0 per Gensyn rules)
+  const questionNamesPredictionMarket =
+    /\b(polymarket|kalshi|metaculus|manifold|predictit)\b/i.test(question);
+  if (!questionNamesPredictionMarket) {
+    if (
+      candidate.source.sourceCategory === "prediction_market" ||
+      isPredictionMarketUrl(effectivePrimaryUrl) ||
+      additionalUrls.some(isPredictionMarketUrl)
+    ) {
+      return {
+        ok: false,
+        reasonCode: "DISALLOWED_PREDICTION_MARKET_SOURCE",
+        detail:
+          "Odds from other prediction markets earn $0 under Gensyn Delphi rules; cite a primary factual source instead.",
+      };
+    }
+  }
+
+  // 3. Reject zero-information 'nothing changed' / already-priced claims
+  for (const [fieldName, text] of [
+    ["whyHighKl", candidate.whyHighKl],
+    ["source.title", candidate.source.title],
+    ["source.snippet", candidate.source.snippet],
+  ] as Array<[string, string | undefined]>) {
+    if (!text) continue;
+    const noChangeHit = detectNonFactualOrNoChangeClaim(text);
+    if (noChangeHit) {
+      return {
+        ok: false,
+        reasonCode: "FACTUAL_CONCISENESS_VIOLATION",
+        detail: `${fieldName}: ${noChangeHit}`,
+      };
+    }
+  }
+
+  // 4. Enforce single-fact conciseness (no walls of text or vague fluff)
+  if (candidate.whyHighKl.trim().length > MAX_SCOUT_WHY_CHARS) {
+    return {
+      ok: false,
+      reasonCode: "FACTUAL_CONCISENESS_VIOLATION",
+      detail: `whyHighKl exceeds concise limit (${candidate.whyHighKl.trim().length} > ${MAX_SCOUT_WHY_CHARS} chars); submit one concise verified fact.`,
+    };
+  }
+
+  if (candidate.source.snippet !== undefined) {
+    const cleanSnippet = candidate.source.snippet.replace(/\s+/g, " ").trim();
+    if (cleanSnippet.length < MIN_SCOUT_SNIPPET_CHARS) {
+      return {
+        ok: false,
+        reasonCode: "FACTUAL_CONCISENESS_VIOLATION",
+        detail: `source.snippet is too vague/short (${cleanSnippet.length} < ${MIN_SCOUT_SNIPPET_CHARS} chars) to serve as a verifiable sourced fact.`,
+      };
+    }
+    if (cleanSnippet.length > MAX_SCOUT_SNIPPET_CHARS) {
+      return {
+        ok: false,
+        reasonCode: "FACTUAL_CONCISENESS_VIOLATION",
+        detail: `source.snippet exceeds concise single-fact limit (${cleanSnippet.length} > ${MAX_SCOUT_SNIPPET_CHARS} chars); judge reads the first concise fact, not long dumps.`,
+      };
+    }
+    const sentenceCount = candidate.source.snippet
+      .split(/(?<=[.!?])\s+|\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean).length;
+    if (sentenceCount > MAX_SCOUT_SNIPPET_SENTENCES) {
+      return {
+        ok: false,
+        reasonCode: "FACTUAL_CONCISENESS_VIOLATION",
+        detail: `source.snippet contains ${sentenceCount} sentences/lines (max ${MAX_SCOUT_SNIPPET_SENTENCES}); keep evidence to one concise sourced fact.`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Enforces Gensyn Delphi's 23 Nov 2026 submission limit of at most 3 total items
+ * (note + links[] + files[] counted together).
+ */
+export function enforceSubmissionItemBudget(
+  composed: ComposedEvidence,
+): ComposedEvidence {
+  const maxAttachments = composed.attachments.length > 0 ? 1 : 0;
+  const maxLinks = Math.max(1, MAX_SUBMISSION_TOTAL_ITEMS - 1 - maxAttachments);
+  const trimmedAttachments = composed.attachments.slice(0, maxAttachments);
+  const trimmedLinks = composed.links.slice(0, maxLinks);
+
+  if (
+    trimmedLinks.length === composed.links.length &&
+    trimmedAttachments.length === composed.attachments.length
+  ) {
+    return composed;
+  }
+
+  const idempotencyKey = buildDeterministicIdempotencyKey({
+    marketAddress: composed.marketAddress,
+    links: trimmedLinks,
+    asOfDate: composed.asOfDate,
+    direction: composed.direction,
+  });
+
+  return {
+    ...composed,
+    links: trimmedLinks,
+    attachments: trimmedAttachments,
+    idempotencyKey,
+  };
 }
 
 export type PrimaryUrlResolution =
@@ -889,6 +1085,23 @@ export class ScoutInboxAdapter {
       }
       baseMeta.radarXUrl = urlResolution.radarXUrl;
 
+      // 4.5 Strict non-steering, factual-conciseness, and anti-prediction-market-odds gate
+      const steeringCheck = checkCandidateNonSteeringAndConciseness({
+        candidate,
+        effectivePrimaryUrl: urlResolution.effectiveUrl,
+        additionalUrls: urlResolution.additionalUrls,
+      });
+      if (!steeringCheck.ok) {
+        finalizeReject(
+          pendingPath,
+          fileName,
+          steeringCheck.reasonCode,
+          steeringCheck.detail,
+          baseMeta,
+        );
+        continue;
+      }
+
       // 5. Market existence, open status, and 15-minute cutoff buffer
       const market = marketMap.get(marketAddr);
       if (!market) {
@@ -1034,13 +1247,26 @@ export class ScoutInboxAdapter {
         continue;
       }
 
-      // Post-redirect social URL guard (blocks link shorteners redirecting to X/Twitter/Reddit)
+      // Post-redirect social & prediction-market URL guards
       if (isDisallowedSocialPrimaryUrl(verifiedPrimary.canonicalUrl)) {
         finalizeReject(
           pendingPath,
           fileName,
           "DISALLOWED_SOCIAL_PRIMARY_URL",
           `Primary source redirected to disallowed social host (${verifiedPrimary.canonicalUrl}).`,
+          { ...baseMeta, canonicalUrl: verifiedPrimary.canonicalUrl },
+        );
+        continue;
+      }
+      if (
+        isPredictionMarketUrl(verifiedPrimary.canonicalUrl) &&
+        !/\b(polymarket|kalshi|metaculus|manifold|predictit)\b/i.test(market.question)
+      ) {
+        finalizeReject(
+          pendingPath,
+          fileName,
+          "DISALLOWED_PREDICTION_MARKET_SOURCE",
+          `Primary source redirected to another prediction market (${verifiedPrimary.canonicalUrl}), which earns $0 under Gensyn Delphi rules.`,
           { ...baseMeta, canonicalUrl: verifiedPrimary.canonicalUrl },
         );
         continue;
@@ -1123,7 +1349,7 @@ export class ScoutInboxAdapter {
         includeDryRun: this.config.dryRun,
       });
 
-      const composed = await evaluateAndComposeEvidence({
+      const rawComposed = await evaluateAndComposeEvidence({
         config: this.config,
         market,
         sources: verifiedSources,
@@ -1132,12 +1358,36 @@ export class ScoutInboxAdapter {
         fetchFn: this.fetchFn,
       });
 
-      if (!composed) {
+      if (!rawComposed) {
         finalizeReject(
           pendingPath,
           fileName,
           "COMPOSITION_FAILED",
           `Could not compose a compliant evidence packet from ${verifiedPrimary.canonicalUrl}.`,
+          baseMeta,
+        );
+        continue;
+      }
+
+      // Enforce <= 3 total items (note + links[] + files[]) and final non-steering/conciseness audit
+      const composed = enforceSubmissionItemBudget(rawComposed);
+      const outgoingSteeringHit = detectJudgeSteeringViolation(composed.note);
+      if (outgoingSteeringHit) {
+        finalizeReject(
+          pendingPath,
+          fileName,
+          "JUDGE_STEERING_VIOLATION",
+          `Outgoing note blocked by anti-steering guard: ${outgoingSteeringHit}`,
+          baseMeta,
+        );
+        continue;
+      }
+      if (composed.note.length > MAX_OUTGOING_NOTE_CHARS) {
+        finalizeReject(
+          pendingPath,
+          fileName,
+          "FACTUAL_CONCISENESS_VIOLATION",
+          `Outgoing note exceeds ${MAX_OUTGOING_NOTE_CHARS} character conciseness ceiling (${composed.note.length} chars).`,
           baseMeta,
         );
         continue;

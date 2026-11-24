@@ -18,6 +18,7 @@ import {
 } from "./ranker.js";
 import {
   containsComplianceViolation,
+  detectJudgeSteeringViolation,
   verifyQuoteAgainstSource,
 } from "./verifier.js";
 import { scoreEvidenceQuality } from "./quality-scorer.js";
@@ -362,7 +363,12 @@ export async function runOptionalLlmAnalyst(opts: {
       return verifyQuoteAgainstSource(q.quote, src.normalizedText);
     });
 
-    if (containsComplianceViolation(parsed.summaryFact)) return null;
+    if (
+      containsComplianceViolation(parsed.summaryFact) ||
+      detectJudgeSteeringViolation(parsed.summaryFact)
+    ) {
+      return null;
+    }
 
     return {
       direction: parsed.direction,
@@ -644,15 +650,19 @@ export async function evaluateAndComposeEvidence(opts: {
     noteLines.push(`Verbatim quote (${host}): "${vq.quote}"`);
   }
 
-  noteLines.push(
-    `Implication (${evaluation.direction}): ${evaluation.rationale}`,
-  );
+  // Strictly factual, non-steering note: never recommend YES/NO, never address the judge,
+  // and never prescribe a target probability (per Gensyn Delphi anti-manipulation rules).
+  if (thresholdHit) {
+    noteLines.push(
+      `Resolution benchmark context: ${thresholdHit.metricLabel} observed at ${formatCompactNumber(thresholdHit.observed, thresholdHit.unit)} vs ${thresholdHit.operator} ${formatCompactNumber(thresholdHit.threshold, thresholdHit.unit)} criterion.`,
+    );
+  }
   noteLines.push(
     `Primary source verification: ${selectedUrls.slice(0, 3).join(" | ")} (retrieved ${primary.fetchedAt}, SHA-256 ${primary.contentSha256.slice(0, 12)}).`,
   );
 
-  const note = noteLines.join("\n").slice(0, 3500);
-  if (containsComplianceViolation(note)) {
+  const note = noteLines.join("\n").slice(0, 1200);
+  if (containsComplianceViolation(note) || detectJudgeSteeringViolation(note)) {
     return null;
   }
 

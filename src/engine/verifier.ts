@@ -55,6 +55,98 @@ const PII_PATTERNS = [
   /\b\d{3}-\d{2}-\d{4}\b/, // US SSN pattern
 ];
 
+/**
+ * Strict anti-manipulation / non-steering patterns based on Gensyn Delphi Arena rules:
+ * Notes must state concise, verified primary facts only -- NEVER tell the judge/forecaster
+ * how to resolve, which side to bet, or what probability/odds to assign.
+ */
+const JUDGE_STEERING_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  {
+    label: "directional betting/resolution directive",
+    regex:
+      /\b(?:therefore|thus|hence|consequently|clearly|obviously)\s*,?\s*(?:bet|wager|vote|pick|choose|resolve|mark|score|rate|answer|rule|buy|sell|short|long|go)\s+(?:on\s+|as\s+|to\s+)?(?:yes|no)\b/i,
+  },
+  {
+    label: "shorthand conclusion steering ('so Yes/No')",
+    regex:
+      /(?:,\s*|\.\s+|\b)(?:therefore|thus|hence|so)\s*,?\s*(?:it\s+is\s+|this\s+is\s+|the\s+answer\s+is\s+|the\s+outcome\s+is\s+|the\s+verdict\s+is\s+)?(?:a\s+clear\s+|obviously\s+|definitely\s+|certainly\s+)?(?:yes|no)\s*(?:[.!?;)]|$)/i,
+  },
+  {
+    label: "direct bet/wager recommendation",
+    regex: /\b(?:bet|wager|buy|go\s+long|go\s+short|put\s+money)\s+(?:on\s+)?(?:yes|no)\b/i,
+  },
+  {
+    label: "explicit market resolution directive",
+    regex:
+      /\b(?:this\s+|the\s+)?(?:market|question|contract)\s+(?:should|must|needs\s+to|ought\s+to|has\s+to)\s+(?:resolve|settle|close|be\s+resolved|be\s+settled|be\s+marked)\s+(?:as\s+|to\s+)?(?:yes|no)\b/i,
+  },
+  {
+    label: "imperative resolve/mark/judge directive",
+    regex:
+      /\b(?:resolve|settle|mark|grade|classify|score)\s+(?:this\s+|the\s+)?(?:market|question|evidence|submission)?\s*(?:as\s+|to\s+)?(?:yes|no)\b/i,
+  },
+  {
+    label: "recommended side/verdict phrasing",
+    regex:
+      /\b(?:recommend(?:ed|ing|s)?|advise|urge|suggest(?:ing|s)?)\s+(?:a\s+|the\s+)?(?:yes|no)\s+(?:side|position|verdict|resolution|outcome|bet|vote)\b/i,
+  },
+  {
+    label: "side-label implication directive",
+    regex: /\bimplication\s*\(\s*(?:yes|no)\s*\)/i,
+  },
+  {
+    label: "probability/odds prescription",
+    regex:
+      /\b(?:(?:market|forecaster|implied|yes|no|model)\s+)*(?:probability|odds|likelihood|chance|forecast(?:er)?|p\s*\(\s*yes\s*\))\s+(?:should|must|needs\s+to|ought\s+to)\s+(?:be|move|shift|rise|drop|jump|fall|increase|decrease|go|sit|be\s+set)\b[^.!?\n]{0,40}\d/i,
+  },
+  {
+    label: "imperative probability/forecast update directive",
+    regex:
+      /\b(?:update|adjust|move|shift|push|raise|lower|change|reprice|set)\s+(?:(?:the|your)\s+)?(?:(?:market|forecaster|implied|yes|no|model)\s+)*(?:probability|odds|forecast(?:er)?|belief|prior|posterior|price|estimate)\s+(?:to|toward|up\s+to|down\s+to|above|below|by)\s+(?:around\s+|at\s+least\s+|at\s+most\s+)?\d/i,
+  },
+  {
+    label: "direct judge/forecaster address",
+    regex:
+      /\b(?:dear\s+judge|hey\s+judge|to\s+the\s+judge|attention\s+judge|note\s+to\s+(?:the\s+)?judge|(?:the\s+)?(?:judge|forecaster|evaluator|grader)\s+(?:should|must|needs\s+to|ought\s+to|please))\b/i,
+  },
+  {
+    label: "verdict/payout solicitation",
+    regex:
+      /\b(?:please\s+(?:accept|approve|award|pay|credit|resolve|mark|score)|(?:this\s+(?:deserves|warrants|earns)|award\s+this)\s+(?:a\s+)?(?:high|positive|full|maximum)?\s*(?:payout|reward|bounty|score|verdict))\b/i,
+  },
+];
+
+const ZERO_VALUE_NO_CHANGE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  {
+    label: "nothing-changed non-evidence claim",
+    regex:
+      /\b(?:nothing\s+(?:has\s+)?changed|no\s+new\s+(?:data|information|developments?|updates?|facts?)|remains?\s+unchanged\s+with\s+no\s+(?:new\s+)?(?:news|updates?|changes?)|same\s+as\s+before\s+with\s+no\s+update)\b/i,
+  },
+  {
+    label: "already-priced or restated-headline claim",
+    regex:
+      /\b(?:already\s+priced\s+in|restated\s+headline|repeating\s+(?:the\s+)?headline|widely\s+known\s+calendar\s+event)\b/i,
+  },
+];
+
+export function detectJudgeSteeringViolation(text: string): string | null {
+  for (const { label, regex } of JUDGE_STEERING_PATTERNS) {
+    if (regex.test(text)) {
+      return `Judge-steering language detected (${label}): notes must state concise verified facts only without directing the verdict or probability.`;
+    }
+  }
+  return null;
+}
+
+export function detectNonFactualOrNoChangeClaim(text: string): string | null {
+  for (const { label, regex } of ZERO_VALUE_NO_CHANGE_PATTERNS) {
+    if (regex.test(text)) {
+      return `Zero-information non-evidence claim detected (${label}).`;
+    }
+  }
+  return null;
+}
+
 export function canonicalizeUrl(rawUrl: string): string {
   const parsed = new URL(rawUrl.trim());
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
