@@ -6,6 +6,19 @@ Built directly on `@gensyn-ai/gensyn-delphi-sdk@2.4.0` `/v1` Evidence API contra
 
 - **Pre-Registered Payout Wallet:** `0x57A46E4E5F538452E4D672EF9D48e3e90E10A81C`
 - **Competition Launch:** `2026-11-25 17:00 UTC` (`2026-11-26 01:00 UTC+8`)
+- **Live Showcase Dashboard:** [https://alphonshhhomenicmtu.github.io/gensyn-delphi-miner/](https://alphonshhhomenicmtu.github.io/gensyn-delphi-miner/)
+- **1080p Demo Video (YouTube):** [https://www.youtube.com/watch?v=ghRzxNW0_rI](https://www.youtube.com/watch?v=ghRzxNW0_rI) ([short](https://youtu.be/ghRzxNW0_rI))
+- **1080p Demo Video (Google Drive Mirror):** [https://drive.google.com/file/d/1-bkeZNGTsHlrx5SCIypzm3MaWaRoW7wt/view?usp=sharing](https://drive.google.com/file/d/1-bkeZNGTsHlrx5SCIypzm3MaWaRoW7wt/view?usp=sharing)
+
+---
+
+## Demo & Live Dashboard Screenshots
+
+| Live Mainnet Telemetry (`16/10` Qualified) | Interactive KL-Divergence & Quality Simulator | 5× Feedback Bounty Engineering Reports |
+| --- | --- | --- |
+| ![Live Mainnet Telemetry](./docs/screenshots/01-hero-telemetry.png) | ![KL & Quality Simulator](./docs/screenshots/02-kl-quality-simulator.png) | ![Feedback Bounties](./docs/screenshots/03-feedback-bounties.png) |
+
+Reproducible video pipeline: [`demo-video/render_video.py`](./demo-video/render_video.py) + [`demo-video/NARRATION_SCRIPT.md`](./demo-video/NARRATION_SCRIPT.md).
 
 ---
 

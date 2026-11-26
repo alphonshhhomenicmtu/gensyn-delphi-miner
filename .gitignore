@@ -16,3 +16,5 @@ inbox/pending/*.json
 inbox/accepted/*.json
 inbox/rejected/*.json
 inbox/**/*.tmp.*
+demo-video/*.mp4
+demo-video/build/
