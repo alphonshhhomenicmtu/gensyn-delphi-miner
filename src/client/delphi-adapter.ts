@@ -361,7 +361,10 @@ export class DelphiEvidenceAdapter {
   async getEntryState(marketAddress: string): Promise<EntryState> {
     if (this.config.dryRun && !this.config.delphiApiKey) {
       const localCount = this.ledger
-        ? this.ledger.listSubmissions({ marketAddress, includeDryRun: true }).length
+        ? this.ledger.countSlotConsumingSubmissions({
+            marketAddress,
+            includeDryRun: true,
+          })
         : 0;
       const remaining = Math.max(0, 3 - localCount);
       return {

@@ -206,4 +206,355 @@ describe("DelphiEvidenceAdapter & SubmissionLedger", () => {
     ledger.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  it("countSlotConsumingSubmissions counts accepted & in-flight rows while excluding duplicate, not_accepted, rejected, failed, and unmatched", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-slot-count-"));
+    const ledger = new SubmissionLedger(tmpDir);
+    const market = "0xslotmarket000000000000000000000000000001";
+
+    // 1. Finalized 'duplicate' (local + remote-synced) -> MUST NOT consume slot
+    ledger.reserveSubmissionIntent({
+      idempotencyKey: "k-dup-local",
+      marketAddress: market,
+      direction: "YES",
+      note: "Dup local",
+      links: ["https://example.gov/dup-1"],
+      files: [],
+      priorYes: 0.5,
+      posteriorYes: 0.65,
+      klNats: 0.05,
+      dryRun: false,
+    });
+    ledger.updateFromRemoteSubmission("k-dup-local", {
+      id: "sub_dup_1",
+      createdAt: "2026-11-26T00:00:00Z",
+      agentId: "agent-1",
+      note: "Dup local",
+      links: ["https://example.gov/dup-1"],
+      files: [],
+      status: "judged",
+      markets: [
+        {
+          marketAddress: market,
+          status: "judged",
+          verdict: "duplicate",
+          reason: "Already submitted.",
+          bounty: { amount: "0", state: "none" },
+          settlementUpTo: null,
+        },
+      ],
+    });
+    ledger.syncRemoteSubmission({
+      id: "sub_dup_remote",
+      createdAt: "2026-11-26T00:01:00Z",
+      agentId: "agent-1",
+      note: "Dup remote",
+      links: ["https://example.gov/dup-2"],
+      files: [],
+      status: "judged",
+      markets: [
+        {
+          marketAddress: market,
+          status: "judged",
+          verdict: "duplicate",
+          reason: "Duplicate.",
+          bounty: { amount: "0", state: "none" },
+          settlementUpTo: null,
+        },
+      ],
+    });
+
+    // 2. Finalized 'not_accepted' -> MUST NOT consume slot
+    ledger.syncRemoteSubmission({
+      id: "sub_not_acc_1",
+      createdAt: "2026-11-26T00:02:00Z",
+      agentId: "agent-1",
+      note: "Not accepted",
+      links: ["https://example.gov/na-1"],
+      files: [],
+      status: "judged",
+      markets: [
+        {
+          marketAddress: market,
+          status: "judged",
+          verdict: "not_accepted",
+          reason: "Insufficient shift.",
+          bounty: { amount: "0", state: "none" },
+          settlementUpTo: null,
+        },
+      ],
+    });
+
+    // 3. Rejected / failed / unmatched -> MUST NOT consume slot
+    for (const status of ["rejected", "failed", "unmatched"] as const) {
+      ledger.syncRemoteSubmission({
+        id: `sub_${status}`,
+        createdAt: "2026-11-26T00:03:00Z",
+        agentId: "agent-1",
+        note: `Status ${status}`,
+        links: [`https://example.gov/${status}`],
+        files: [],
+        status,
+        markets: [
+          {
+            marketAddress: market,
+            status,
+            verdict: null,
+            reason: status,
+            bounty: null,
+            settlementUpTo: null,
+          },
+        ],
+      });
+    }
+
+    expect(ledger.countSlotConsumingSubmissions({ marketAddress: market, includeDryRun: false })).toBe(0);
+
+    // 4. In-flight (pending_send, queued, judging) + finalized 'accepted' -> MUST consume slots
+    ledger.reserveSubmissionIntent({
+      idempotencyKey: "k-pending-send",
+      marketAddress: market,
+      direction: "YES",
+      note: "Pending send",
+      links: ["https://example.gov/pending"],
+      files: [],
+      priorYes: 0.5,
+      posteriorYes: 0.7,
+      klNats: 0.08,
+      dryRun: false,
+    });
+    ledger.syncRemoteSubmission({
+      id: "sub_queued",
+      createdAt: "2026-11-26T00:04:00Z",
+      agentId: "agent-1",
+      note: "Queued",
+      links: ["https://example.gov/queued"],
+      files: [],
+      status: "queued",
+      markets: [
+        {
+          marketAddress: market,
+          status: "queued",
+          verdict: null,
+          reason: null,
+          bounty: null,
+          settlementUpTo: null,
+        },
+      ],
+    });
+    ledger.syncRemoteSubmission({
+      id: "sub_judging",
+      createdAt: "2026-11-26T00:05:00Z",
+      agentId: "agent-1",
+      note: "Judging",
+      links: ["https://example.gov/judging"],
+      files: [],
+      status: "judging",
+      markets: [
+        {
+          marketAddress: market,
+          status: "judging",
+          verdict: null,
+          reason: null,
+          bounty: null,
+          settlementUpTo: null,
+        },
+      ],
+    });
+    ledger.syncRemoteSubmission({
+      id: "sub_accepted",
+      createdAt: "2026-11-26T00:06:00Z",
+      agentId: "agent-1",
+      note: "Accepted",
+      links: ["https://example.gov/accepted"],
+      files: [],
+      status: "judged",
+      markets: [
+        {
+          marketAddress: market,
+          status: "judged",
+          verdict: "accepted",
+          reason: "Accepted.",
+          bounty: { amount: "1000000", state: "held" },
+          settlementUpTo: "2000000",
+        },
+      ],
+    });
+
+    // 5. Dry-run row counts only when includeDryRun=true
+    ledger.reserveSubmissionIntent({
+      idempotencyKey: "k-dry-run",
+      marketAddress: market,
+      direction: "YES",
+      note: "Dry run",
+      links: ["https://example.gov/dry"],
+      files: [],
+      priorYes: 0.5,
+      posteriorYes: 0.7,
+      klNats: 0.08,
+      dryRun: true,
+    });
+
+    expect(ledger.countSlotConsumingSubmissions({ marketAddress: market, includeDryRun: false })).toBe(4);
+    expect(ledger.countSlotConsumingSubmissions({ marketAddress: market, includeDryRun: true })).toBe(5);
+
+    ledger.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("getActiveStanceForMarket ignores duplicate, irrelevant, not_accepted, unmatched, rejected, and failed rows and only locks active/accepted stances", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-active-stance-"));
+    const ledger = new SubmissionLedger(tmpDir);
+    const market = "0x42fdc3fb00000000000000000000000000000000";
+
+    // Finalized 'duplicate' and 'irrelevant' on NO (exact FIDE Chess failure mode)
+    for (const [id, verdict] of [
+      ["sub_dup_chess", "duplicate"],
+      ["sub_irr_chess", "irrelevant"],
+      ["sub_na_chess", "not_accepted"],
+    ] as const) {
+      ledger.reserveSubmissionIntent({
+        idempotencyKey: `k-${id}`,
+        marketAddress: market,
+        direction: "NO",
+        note: `Non-accepted ${verdict}`,
+        links: [`https://example.org/${id}`],
+        files: [],
+        priorYes: 0.52,
+        posteriorYes: 0.35,
+        klNats: 0.06,
+        dryRun: false,
+      });
+      ledger.updateFromRemoteSubmission(`k-${id}`, {
+        id,
+        createdAt: "2026-11-26T00:00:00Z",
+        agentId: "agent-1",
+        note: `Non-accepted ${verdict}`,
+        links: [`https://example.org/${id}`],
+        files: [],
+        status: "judged",
+        markets: [
+          {
+            marketAddress: market,
+            status: "judged",
+            verdict,
+            reason: `Verdict=${verdict}`,
+            bounty: { amount: "0", state: "none" },
+            settlementUpTo: null,
+          },
+        ],
+      });
+    }
+
+    // Remote-synced 'unmatched', 'rejected', and 'failed' NO rows must also NOT lock stance
+    for (const [id, status] of [
+      ["rem_unmatched", "unmatched"],
+      ["rem_rejected", "rejected"],
+      ["rem_failed", "failed"],
+    ] as const) {
+      ledger.syncRemoteSubmission(
+        {
+          id,
+          createdAt: "2026-11-26T00:01:00Z",
+          agentId: "agent-1",
+          note: status,
+          links: [`https://example.org/${id}`],
+          files: [],
+          status,
+          markets: [
+            {
+              marketAddress: market,
+              status,
+              verdict: null,
+              reason: null,
+              bounty: null,
+              settlementUpTo: null,
+            },
+          ],
+        },
+        "NO",
+      );
+    }
+
+    // No slot-consuming/active row exists yet -> stance MUST be null!
+    expect(ledger.getActiveStanceForMarket(market, false)).toBeNull();
+
+    // An accepted YES submission DOES establish an active stance
+    ledger.reserveSubmissionIntent({
+      idempotencyKey: "k-accepted-yes",
+      marketAddress: market,
+      direction: "YES",
+      note: "Accepted YES",
+      links: ["https://example.org/accepted-yes"],
+      files: [],
+      priorYes: 0.45,
+      posteriorYes: 0.68,
+      klNats: 0.09,
+      dryRun: false,
+    });
+    ledger.updateFromRemoteSubmission("k-accepted-yes", {
+      id: "sub_acc_yes",
+      createdAt: "2026-11-26T00:02:00Z",
+      agentId: "agent-1",
+      note: "Accepted YES",
+      links: ["https://example.org/accepted-yes"],
+      files: [],
+      status: "judged",
+      markets: [
+        {
+          marketAddress: market,
+          status: "judged",
+          verdict: "accepted",
+          reason: "Accepted.",
+          bounty: { amount: "1000000", state: "held" },
+          settlementUpTo: "2000000",
+        },
+      ],
+    });
+    expect(ledger.getActiveStanceForMarket(market, false)).toBe("YES");
+
+    // A later finalized 'duplicate' on NO must NOT override the active YES stance
+    ledger.syncRemoteSubmission(
+      {
+        id: "rem_dup_later",
+        createdAt: "2026-11-26T00:05:00Z",
+        agentId: "agent-1",
+        note: "Later duplicate NO",
+        links: ["https://example.org/dup-later"],
+        files: [],
+        status: "judged",
+        markets: [
+          {
+            marketAddress: market,
+            status: "judged",
+            verdict: "duplicate",
+            reason: "Duplicate.",
+            bounty: { amount: "0", state: "none" },
+            settlementUpTo: null,
+          },
+        ],
+      },
+      "NO",
+    );
+    expect(ledger.getActiveStanceForMarket(market, false)).toBe("YES");
+
+    // In-flight queued/pending/judging rows on a fresh market DO lock active stance
+    const market2 = "0x42fdc3fb00000000000000000000000000000002";
+    ledger.reserveSubmissionIntent({
+      idempotencyKey: "k-queued-no",
+      marketAddress: market2,
+      direction: "NO",
+      note: "In-flight NO",
+      links: ["https://example.org/inflight-no"],
+      files: [],
+      priorYes: 0.6,
+      posteriorYes: 0.4,
+      klNats: 0.08,
+      dryRun: false,
+    });
+    expect(ledger.getActiveStanceForMarket(market2, false)).toBe("NO");
+
+    ledger.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });

@@ -1658,4 +1658,896 @@ describe("Grok-8x File-Based Scout Inbox Adapter", () => {
 
     ledger.close();
   });
+
+  it("allows breaking catalysts on markets with prior finalized 'duplicate' and 'not_accepted' rows when remote remainingOnMarket > 0", async () => {
+    const { dataDir, inboxDir } = createTempWorkspace();
+    const jsonRes = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+
+    const PRELIM_HTML_BODY = `<!doctype html>
+<html>
+  <head><title>Mercy Medical Bulletin 9402</title></head>
+  <body>
+    <article>
+      <h1>Mercy Medical Bulletin 9402</h1>
+      <p>Published 2026-11-24 by Orthopedics Press.</p>
+      <p>Dr. Samuel Chen confirmed Quarterback Alpha completed diagnostic MRI scan 9402 on 2026-11-24 showing a 14-day recovery horizon.</p>
+      <p>Surgical team published clearance guidelines requiring 21 rehabilitation sessions before full-contact drills resume.</p>
+    </article>
+  </body>
+</html>`;
+
+    let postCount = 0;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("prelim-practice")) {
+        return new Response(PRELIM_HTML_BODY, {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (url.includes("nfl.com/news/")) {
+        return new Response(SPORTS_HTML_BODY, {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (url.includes("/entry-state")) {
+        return jsonRes(200, {
+          canSubmit: true,
+          remainingOnMarket: 1,
+          judgementPotRemainingBaseUnits: "19340000",
+          rateLimit: { resetAt: "2099-01-01T00:00:00Z" },
+        });
+      }
+      if (url.endsWith("/v1/submissions") && init?.method === "POST") {
+        postCount += 1;
+        // First same-batch drop returns a finalized 'not_accepted' verdict (must NOT burn remainingOnMarket=1)
+        if (postCount === 1) {
+          return jsonRes(202, {
+            id: "sub_live_not_acc_batch",
+            createdAt: new Date().toISOString(),
+            agentId: "evidence-miner-01",
+            note: "ok",
+            links: ["https://www.nfl.com/news/week-12-official-injury-report-prelim"],
+            files: [],
+            status: "judged",
+            markets: [
+              {
+                marketAddress: ADDR_SPORTS,
+                status: "judged",
+                verdict: "not_accepted",
+                reason: "Preliminary bulletin did not shift belief.",
+                bounty: { amount: "0", state: "none" },
+                settlementUpTo: null,
+              },
+            ],
+          });
+        }
+        return jsonRes(202, {
+          id: "sub_live_breaking_catalyst",
+          createdAt: new Date().toISOString(),
+          agentId: "evidence-miner-01",
+          note: "ok",
+          links: ["https://www.nfl.com/news/week-12-official-injury-report"],
+          files: [],
+          status: "judged",
+          markets: [
+            {
+              marketAddress: ADDR_SPORTS,
+              status: "judged",
+              verdict: "accepted",
+              reason: "Breaking catalyst confirmed out.",
+              bounty: { amount: "3500000", state: "held" },
+              settlementUpTo: "5000000",
+            },
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const config = loadConfig({
+      dryRun: false,
+      delphiApiKey: "test-live-key",
+      dataDir,
+      inboxDir,
+      maxSubmissionsPerCycle: 5,
+    });
+    const ledger = new SubmissionLedger(dataDir);
+    const adapter = new DelphiEvidenceAdapter({
+      config,
+      ledger,
+      rateLimiter: new AdaptiveRateLimiter({
+        minIntervalMs: 0,
+        maxRetries: 0,
+        sleepFn: async () => {},
+      }),
+      httpClient: new ResilientHttpClient({
+        fetchFn: mockFetch,
+        maxRetries: 0,
+        sleepFn: async () => {},
+      }),
+      fetchFn: mockFetch,
+    });
+    const inbox = new ScoutInboxAdapter({
+      config,
+      adapter,
+      ledger,
+      fetchFn: mockFetch,
+      log: () => {},
+    });
+
+    // Seed 3 finalized non-slot-consuming rows on ADDR_SPORTS (2 duplicate + 1 not_accepted)
+    // plus 1 real accepted row on ADDR_SPORTS; previously localSubCount=4 locally blocked
+    // any breaking catalyst with MARKET_SLOT_CAP_REACHED even though remote remainingOnMarket=1.
+    for (const [id, verdict] of [
+      ["rem_dup_1", "duplicate"],
+      ["rem_dup_2", "duplicate"],
+      ["rem_na_1", "not_accepted"],
+    ] as const) {
+      ledger.syncRemoteSubmission(
+        {
+          id,
+          createdAt: "2026-11-25T18:00:00Z",
+          agentId: "evidence-miner-01",
+          note: `Prior unrelated ${verdict} evidence (${id}) on training facility weather.`,
+          links: [`https://example.org/unrelated-${id}`],
+          files: [],
+          status: "judged",
+          markets: [
+            {
+              marketAddress: ADDR_SPORTS,
+              status: "judged",
+              verdict,
+              reason: `Remote ${verdict}`,
+              bounty: { amount: "0", state: "none" },
+              settlementUpTo: null,
+            },
+          ],
+        },
+        "YES",
+      );
+    }
+
+    // 1. First candidate in batch gets finalized 'not_accepted' -> allowed & must not consume cached remainingOnMarket=1
+    dropPendingJson(
+      inboxDir,
+      "01-prelim-not-accepted.json",
+      makeSportsCandidate({
+        whyHighKl:
+          "Dr. Samuel Chen confirmed Quarterback Alpha completed MRI scan 9402 with 14-day recovery horizon.",
+        source: {
+          ...makeSportsCandidate().source,
+          url: "https://www.nfl.com/news/week-12-prelim-practice",
+          title: "Mercy Medical Bulletin 9402",
+          publishedAt: "2026-11-24T12:00:00Z",
+          snippet:
+            "Dr. Samuel Chen confirmed Quarterback Alpha completed diagnostic MRI scan 9402 on 2026-11-24 showing a 14-day recovery horizon.",
+          structuredMetrics: [
+            {
+              label: "Recovery horizon days",
+              value: "14 days",
+              numericValue: 14,
+              observedAtUtc: "2026-11-24T12:00:00Z",
+            },
+          ],
+        },
+      }),
+    );
+
+    // 2. Second breaking catalyst in the SAME batch (distinct URL/fact) -> must NOT hit MARKET_SLOT_CAP_REACHED and gets ACCEPTED_SUBMITTED
+    dropPendingJson(
+      inboxDir,
+      "02-breaking-catalyst.json",
+      makeSportsCandidate({
+        whyHighKl:
+          "Final Week 12 league inactive list confirms Quarterback Alpha ruled out before kickoff.",
+        source: {
+          ...makeSportsCandidate().source,
+          url: "https://www.nfl.com/news/week-12-official-injury-report",
+        },
+      }),
+    );
+
+    const report = await inbox.processPending({ markets: makeSampleMarkets() });
+    expect(postCount).toBe(2);
+    expect(report.rejected).toBe(0);
+    expect(report.accepted).toBe(2);
+    expect(report.items[0]?.reasonCode).toBe("ACCEPTED_SUBMITTED");
+    expect(report.items[1]?.reasonCode).toBe("ACCEPTED_SUBMITTED");
+    expect(report.items[1]?.receipt.submissionId).toBe("sub_live_breaking_catalyst");
+
+    // Now SQLite has 1 accepted + 4 non-slot-consuming rows (countSlotConsumingSubmissions = 1)
+    expect(
+      ledger.countSlotConsumingSubmissions({ marketAddress: ADDR_SPORTS, includeDryRun: false }),
+    ).toBe(1);
+
+    // Seed 2 more real slot-consuming rows (1 queued + 1 pending_send) -> total 3 slot-consuming rows
+    ledger.syncRemoteSubmission({
+      id: "rem_queued_slot2",
+      createdAt: "2026-11-26T01:00:00Z",
+      agentId: "evidence-miner-01",
+      note: "Queued slot 2",
+      links: ["https://example.org/slot2"],
+      files: [],
+      status: "queued",
+      markets: [
+        {
+          marketAddress: ADDR_SPORTS,
+          status: "queued",
+          verdict: null,
+          reason: null,
+          bounty: null,
+          settlementUpTo: null,
+        },
+      ],
+    });
+    ledger.reserveSubmissionIntent({
+      idempotencyKey: "local-inflight-slot3",
+      marketAddress: ADDR_SPORTS,
+      direction: "YES",
+      note: "Pending send slot 3",
+      links: ["https://example.org/slot3"],
+      files: [],
+      priorYes: 0.46,
+      posteriorYes: 0.65,
+      klNats: 0.08,
+      dryRun: false,
+    });
+    expect(
+      ledger.countSlotConsumingSubmissions({ marketAddress: ADDR_SPORTS, includeDryRun: false }),
+    ).toBe(3);
+
+    // 4th attempt when 3 real slot-consuming rows exist MUST still reject with MARKET_SLOT_CAP_REACHED
+    dropPendingJson(
+      inboxDir,
+      "03-true-4th-slot.json",
+      makeSportsCandidate({
+        source: {
+          ...makeSportsCandidate().source,
+          url: "https://www.nfl.com/news/week-12-official-injury-report-4th",
+        },
+      }),
+    );
+    const capReport = await inbox.processPending({ markets: makeSampleMarkets() });
+    expect(capReport.rejected).toBe(1);
+    expect(capReport.items[0]?.reasonCode).toBe("MARKET_SLOT_CAP_REACHED");
+
+    ledger.close();
+  });
+
+  it("honors verified fresh (<24h) breaking-catalyst scout estimates for non-English primary_news while strictly blocking stale/weak/duplicate/out-of-band items", async () => {
+    const { dataDir, inboxDir } = createTempWorkspace();
+    const config = loadConfig({ dryRun: true, dataDir, inboxDir });
+    const ledger = new SubmissionLedger(dataDir);
+
+    const fixedNowMs = Date.parse("2026-11-26T09:00:00.000Z");
+    const francePublishedAt = "2026-11-26T08:45:49.000Z"; // 14 min old (<24h)
+    const turkeyPublishedAt = "2026-11-25T16:00:00.000Z"; // 17h old (<24h)
+    const stalePublishedAt = "2026-11-25T07:00:00.000Z"; // 26h old (>=24h)
+
+    const ADDR_FRANCE = "0x10f7f232cf20f579ef3929d699e49e8ffd4c1e94";
+    const ADDR_TURKEY = "0x48c2f4d761be00f8d9342a7de34d54673c506631";
+
+    const markets: CompetitionMarket[] = [
+      ...makeSampleMarkets(),
+      {
+        address: ADDR_FRANCE,
+        question: "Will France invoke Article 49.3 on the 2027 PLFSS between Nov 28 and Dec 11, 2026?",
+        status: "open",
+        yesProbability: 0.418946,
+        noProbability: 0.581054,
+        forecasterYesProbability: 0.418946,
+        evidenceCutoffAt: FUTURE_CUTOFF,
+        closeAt: "2099-12-15T00:00:00Z",
+        createdAt: "2026-11-24T01:00:00Z",
+        category: "votes_government",
+        description: null,
+        resolutionCriteria: null,
+        dataSources: [],
+        judgementPotRemainingUsdc: 50,
+        submissionCount: 0,
+        raw: {
+          address: ADDR_FRANCE,
+          question: "Will France invoke Article 49.3 on the 2027 PLFSS between Nov 28 and Dec 11, 2026?",
+          status: "open",
+          odds: { yes: 0.418946, no: 0.581054 },
+          forecasterProbability: 0.418946,
+          evidenceCutoffAt: FUTURE_CUTOFF,
+        },
+      },
+      {
+        address: ADDR_TURKEY,
+        question: "Will TurkStat report Turkey's annual CPI inflation for November 2026 at 30.00% or higher on Dec 3, 2026?",
+        status: "open",
+        yesProbability: 0.608348,
+        noProbability: 0.391652,
+        forecasterYesProbability: 0.608348,
+        evidenceCutoffAt: FUTURE_CUTOFF,
+        closeAt: "2099-12-15T00:00:00Z",
+        createdAt: "2026-11-24T01:00:00Z",
+        category: "official_statistics",
+        description: null,
+        resolutionCriteria: null,
+        dataSources: [],
+        judgementPotRemainingUsdc: 50,
+        submissionCount: 0,
+        raw: {
+          address: ADDR_TURKEY,
+          question: "Will TurkStat report Turkey's annual CPI inflation for November 2026 at 30.00% or higher on Dec 3, 2026?",
+          status: "open",
+          odds: { yes: 0.608348, no: 0.391652 },
+          forecasterProbability: 0.608348,
+          evidenceCutoffAt: FUTURE_CUTOFF,
+        },
+      },
+    ];
+
+    const franceHtml = `<!doctype html><html><head><title>INFO LCP - Budget de la Secu: echec CMP PLFSS 2027</title></head><body><article><h1>INFO LCP - Budget de la Secu: echec de la reunion de conciliation</h1><p>Pas d'accord entre deputes et senateurs sur le projet de loi de financement de la Securite sociale (PLFSS) pour l'annee prochaine. La commission mixte paritaire, qui reunissait ce jeudi matin sept deputes et sept senateurs, n'a pas permis de trouver un compromis sur le texte entre les deux Chambres du Parlement sur France PLFSS 2027.</p></article></body></html>`;
+    const turkeyHtml = `<!doctype html><html><head><title>ForInvest Haber Anketi: Kasim Ayi Medyan TUFE Beklentisi 29.95% (2026)</title></head><body><article><h1>ForInvest Kasim 2026 Turkey CPI Anketi</h1><p>ForInvest haber anketine katilan 12 ekonomistin TurkStat Kasim 2026 yillik CPI enflasyon medyan beklentisi yuzde 29.95, aylik medyan beklentisi yuzde 1.1 seviyesinde olustu (aralik 29.9-30.7, ortalama 30.08) 25 Kasim 2026.</p></article></body></html>`;
+    const counterHtml = `<!doctype html><html><head><title>PLFSS Agreement Denied and Cancelled</title></head><body><article><p>France PLFSS Article 49.3 motion was rejected, denied, postponed, and cancelled outright in today's legislative session.</p></article></body></html>`;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("lcp.fr/actualites/info-lcp-budget")) {
+        return new Response(franceHtml, {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (url.includes("foreks.com/haber/detay/turkey-cpi")) {
+        return new Response(turkeyHtml, {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (url.includes("counter-news.example/rejected")) {
+        return new Response(counterHtml, {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (url.includes("outofband-weak.example/eth")) {
+        return new Response(
+          `<!doctype html><html><body><p>Ethereum DeFi TVL brief noting modest protocol rotation across lending venues on Nov 26, 2026.</p></body></html>`,
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const adapter = new DelphiEvidenceAdapter({ config, ledger, fetchFn: mockFetch });
+    const inbox = new ScoutInboxAdapter({
+      config,
+      adapter,
+      ledger,
+      fetchFn: mockFetch,
+      nowFn: () => fixedNowMs,
+      log: () => {},
+    });
+
+    const franceSnippet =
+      "Pas d'accord entre deputes et senateurs sur le projet de loi de financement de la Securite sociale (PLFSS) pour l'annee prochaine.";
+    const turkeySnippet =
+      "ForInvest haber anketine katilan 12 ekonomistin TurkStat Kasim 2026 yillik CPI enflasyon medyan beklentisi yuzde 29.95, aylik medyan beklentisi yuzde 1.1 seviyesinde olustu.";
+
+    // 1. Fresh (<24h) non-English France PLFSS breaking news -> ACCEPTED
+    dropPendingJson(inboxDir, "01-france-plfss-fresh.json", {
+      schema: INBOX_SCHEMA_VERSION,
+      scout: 2,
+      vertical: "votes_government",
+      capturedAt: new Date(fixedNowMs).toISOString(),
+      marketAddress: ADDR_FRANCE,
+      marketQuestion:
+        "Will France invoke Article 49.3 on the 2027 PLFSS between Nov 28 and Dec 11, 2026?",
+      baselineYes: 0.418946,
+      proposedDirection: "YES",
+      whyHighKl:
+        "LCP broke news that the 2027 PLFSS joint committee failed to reach agreement, keeping Article 49.3 in play.",
+      source: {
+        url: "https://lcp.fr/actualites/info-lcp-budget-plfss-cmp",
+        title: "INFO LCP - Budget de la Secu: echec CMP PLFSS 2027",
+        sourceCategory: "primary_news",
+        publishedAt: francePublishedAt,
+        snippet: franceSnippet,
+        structuredMetrics: [
+          {
+            label: "PLFSS 2027 joint committee outcome",
+            value: "no agreement",
+            unit: "qualitative",
+            date: "2026-11-26",
+            observedAtUtc: francePublishedAt,
+          },
+        ],
+        requestMethod: "GET",
+      },
+      estimate: {
+        priorYes: 0.418946,
+        posteriorYes: 0.51,
+        deltaP: 0.091,
+        klNats: 0.0168,
+        requiredKl: 0.015,
+        inSweetSpot: true,
+        qualityFloorCleared: true,
+        duplicate: false,
+      },
+    } satisfies ScoutInboxCandidate);
+
+    // 2. Fresh (<24h, 17h old) Turkish CPI ForInvest consensus print -> ACCEPTED
+    dropPendingJson(inboxDir, "02-turkey-cpi-fresh.json", {
+      schema: INBOX_SCHEMA_VERSION,
+      scout: 4,
+      vertical: "official_statistics",
+      capturedAt: new Date(fixedNowMs).toISOString(),
+      marketAddress: ADDR_TURKEY,
+      marketQuestion:
+        "Will TurkStat report Turkey's annual CPI inflation for November 2026 at 30.00% or higher on Dec 3, 2026?",
+      baselineYes: 0.608348,
+      proposedDirection: "NO",
+      whyHighKl:
+        "ForInvest survey of 12 economists places November CPI median at 29.95% below the 30.00% line.",
+      source: {
+        url: "https://www.foreks.com/haber/detay/turkey-cpi-2995",
+        title: "ForInvest News Survey: November 2026 Turkey CPI Median 29.95%",
+        sourceCategory: "primary_news",
+        publishedAt: turkeyPublishedAt,
+        snippet: turkeySnippet,
+        structuredMetrics: [
+          {
+            label: "Turkey Nov 2026 CPI YoY Median",
+            value: "29.95",
+            unit: "% YoY",
+            date: "2026-11-25",
+            observedAtUtc: turkeyPublishedAt,
+          },
+        ],
+        requestMethod: "GET",
+      },
+      estimate: {
+        priorYes: 0.608348,
+        posteriorYes: 0.485,
+        deltaP: -0.1233,
+        klNats: 0.0315,
+        requiredKl: 0.015,
+        inSweetSpot: true,
+        qualityFloorCleared: true,
+        duplicate: false,
+      },
+    } satisfies ScoutInboxCandidate);
+
+    // 3. Stale (>=24h old) breaking-catalyst candidate -> STILL REJECTED (KL_BELOW_THRESHOLD)
+    dropPendingJson(inboxDir, "03-france-stale-26h.json", {
+      schema: INBOX_SCHEMA_VERSION,
+      scout: 2,
+      vertical: "votes_government",
+      capturedAt: new Date(fixedNowMs).toISOString(),
+      marketAddress: ADDR_FRANCE,
+      marketQuestion:
+        "Will France invoke Article 49.3 on the 2027 PLFSS between Nov 28 and Dec 11, 2026?",
+      baselineYes: 0.418946,
+      proposedDirection: "YES",
+      whyHighKl: "Stale copy from over 24h ago.",
+      source: {
+        url: "https://lcp.fr/actualites/info-lcp-budget-plfss-cmp-stale",
+        title: "INFO LCP - Budget de la Secu: echec CMP PLFSS 2027",
+        sourceCategory: "primary_news",
+        publishedAt: stalePublishedAt,
+        snippet: franceSnippet,
+        structuredMetrics: [
+          {
+            label: "PLFSS 2027 joint committee outcome",
+            value: "no agreement",
+            unit: "qualitative",
+            date: "2026-11-25",
+            observedAtUtc: stalePublishedAt,
+          },
+        ],
+        requestMethod: "GET",
+      },
+      estimate: {
+        priorYes: 0.418946,
+        posteriorYes: 0.51,
+        deltaP: 0.091,
+        klNats: 0.0168,
+        requiredKl: 0.015,
+        inSweetSpot: true,
+        qualityFloorCleared: true,
+        duplicate: false,
+      },
+    } satisfies ScoutInboxCandidate);
+
+    // 4. Duplicate canonical URL with strong fresh estimate -> STILL BLOCKED by dedup
+    dropPendingJson(inboxDir, "04-france-duplicate-url.json", {
+      schema: INBOX_SCHEMA_VERSION,
+      scout: 2,
+      vertical: "votes_government",
+      capturedAt: new Date(fixedNowMs).toISOString(),
+      marketAddress: ADDR_FRANCE,
+      marketQuestion:
+        "Will France invoke Article 49.3 on the 2027 PLFSS between Nov 28 and Dec 11, 2026?",
+      baselineYes: 0.418946,
+      proposedDirection: "YES",
+      whyHighKl: "Duplicate URL resubmission.",
+      source: {
+        url: "https://lcp.fr/actualites/info-lcp-budget-plfss-cmp",
+        title: "INFO LCP - Budget de la Secu: echec CMP PLFSS 2027",
+        sourceCategory: "primary_news",
+        publishedAt: francePublishedAt,
+        snippet: franceSnippet,
+        structuredMetrics: [
+          {
+            label: "PLFSS 2027 joint committee outcome",
+            value: "no agreement",
+            unit: "qualitative",
+            date: "2026-11-26",
+            observedAtUtc: francePublishedAt,
+          },
+        ],
+        requestMethod: "GET",
+      },
+      estimate: {
+        priorYes: 0.418946,
+        posteriorYes: 0.51,
+        deltaP: 0.091,
+        klNats: 0.0168,
+        requiredKl: 0.015,
+        inSweetSpot: true,
+        qualityFloorCleared: true,
+        duplicate: false,
+      },
+    } satisfies ScoutInboxCandidate);
+
+    // 5. Fresh weak estimate (|dP|=0.06 < 0.08) -> STILL REJECTED (KL_BELOW_THRESHOLD)
+    dropPendingJson(inboxDir, "05-france-weak-estimate.json", {
+      schema: INBOX_SCHEMA_VERSION,
+      scout: 2,
+      vertical: "votes_government",
+      capturedAt: new Date(fixedNowMs).toISOString(),
+      marketAddress: ADDR_FRANCE,
+      marketQuestion:
+        "Will France invoke Article 49.3 on the 2027 PLFSS between Nov 28 and Dec 11, 2026?",
+      baselineYes: 0.418946,
+      proposedDirection: "YES",
+      whyHighKl: "Minor shift below 0.08 threshold.",
+      source: {
+        url: "https://lcp.fr/actualites/info-lcp-budget-plfss-weak",
+        title: "INFO LCP - Budget de la Secu: echec CMP PLFSS 2027",
+        sourceCategory: "primary_news",
+        publishedAt: francePublishedAt,
+        snippet: franceSnippet,
+        requestMethod: "GET",
+      },
+      estimate: {
+        priorYes: 0.418946,
+        posteriorYes: 0.4789,
+        deltaP: 0.06,
+        klNats: 0.0074,
+        requiredKl: 0.015,
+        inSweetSpot: true,
+        qualityFloorCleared: true,
+        duplicate: false,
+      },
+    } satisfies ScoutInboxCandidate);
+
+    // 6. Out-of-band (priorYes=0.90) with spoofed klNats=0.05 on |dP|=0.08 (real KL=0.0295 < 0.0375) -> STILL REJECTED
+    dropPendingJson(inboxDir, "06-outofband-insufficient-real-kl.json", {
+      schema: INBOX_SCHEMA_VERSION,
+      scout: 1,
+      vertical: "crypto",
+      capturedAt: new Date(fixedNowMs).toISOString(),
+      marketAddress: ADDR_EXTREME,
+      marketQuestion:
+        "Will Ethereum DeFi chain TVL exceed $40 billion on DeFiLlama before December 15, 2026?",
+      baselineYes: 0.9,
+      proposedDirection: "NO",
+      whyHighKl: "Out-of-band shift only 0.08, insufficient for 0.0375 gate.",
+      source: {
+        url: "https://outofband-weak.example/eth-tvl",
+        title: "Ethereum DeFi TVL Update",
+        sourceCategory: "primary_news",
+        publishedAt: francePublishedAt,
+        snippet:
+          "Ethereum DeFi TVL brief noting modest protocol rotation across lending venues on Nov 26, 2026.",
+        requestMethod: "GET",
+      },
+      estimate: {
+        priorYes: 0.9,
+        posteriorYes: 0.82,
+        deltaP: -0.08,
+        klNats: 0.05,
+        requiredKl: 0.0375,
+        inSweetSpot: false,
+        qualityFloorCleared: true,
+        duplicate: false,
+      },
+    } satisfies ScoutInboxCandidate);
+
+    // 7. English counter-evidence cues opposing proposedDirection=YES -> STILL REJECTED (DIRECTION_MISMATCH)
+    dropPendingJson(inboxDir, "07-counter-cue-direction-mismatch.json", {
+      schema: INBOX_SCHEMA_VERSION,
+      scout: 2,
+      vertical: "votes_government",
+      capturedAt: new Date(fixedNowMs).toISOString(),
+      marketAddress: ADDR_FRANCE,
+      marketQuestion:
+        "Will France invoke Article 49.3 on the 2027 PLFSS between Nov 28 and Dec 11, 2026?",
+      baselineYes: 0.418946,
+      proposedDirection: "YES",
+      whyHighKl: "Source text explicitly says rejected, denied, cancelled.",
+      source: {
+        url: "https://counter-news.example/rejected-plfss",
+        title: "PLFSS Agreement Denied and Cancelled",
+        sourceCategory: "primary_news",
+        publishedAt: francePublishedAt,
+        snippet:
+          "France PLFSS Article 49.3 motion was rejected, denied, postponed, and cancelled outright in today's legislative session.",
+        requestMethod: "GET",
+      },
+      estimate: {
+        priorYes: 0.418946,
+        posteriorYes: 0.51,
+        deltaP: 0.091,
+        klNats: 0.0168,
+        requiredKl: 0.015,
+        inSweetSpot: true,
+        qualityFloorCleared: true,
+        duplicate: false,
+      },
+    } satisfies ScoutInboxCandidate);
+
+    const report = await inbox.processPending({
+      markets,
+      maxSubmissions: 10,
+    });
+
+    expect(report.pendingFound).toBe(7);
+    expect(report.accepted).toBe(2);
+    expect(report.rejected).toBe(5);
+
+    const byFile = new Map(
+      report.items.map((i) => [i.fileName, i]),
+    );
+    expect(byFile.get("01-france-plfss-fresh.json")?.reasonCode).toBe("ACCEPTED_DRY_RUN");
+    expect(byFile.get("01-france-plfss-fresh.json")?.receipt.klNats).toBeGreaterThanOrEqual(0.015);
+    expect(Math.abs(byFile.get("01-france-plfss-fresh.json")?.receipt.deltaP ?? 0)).toBeGreaterThanOrEqual(0.08);
+
+    expect(byFile.get("02-turkey-cpi-fresh.json")?.reasonCode).toBe("ACCEPTED_DRY_RUN");
+    expect(byFile.get("02-turkey-cpi-fresh.json")?.receipt.klNats).toBeGreaterThanOrEqual(0.015);
+    expect(byFile.get("02-turkey-cpi-fresh.json")?.receipt.deltaP).toBeLessThanOrEqual(-0.08);
+
+    expect(byFile.get("03-france-stale-26h.json")?.reasonCode).toBe("KL_BELOW_THRESHOLD");
+    expect(byFile.get("04-france-duplicate-url.json")?.reasonCode).toBe("DUPLICATE_CONTENT_HASH");
+    expect(byFile.get("05-france-weak-estimate.json")?.reasonCode).toBe("KL_BELOW_THRESHOLD");
+    expect(byFile.get("06-outofband-insufficient-real-kl.json")?.reasonCode).toBe("KL_BELOW_THRESHOLD");
+    expect(byFile.get("07-counter-cue-direction-mismatch.json")?.reasonCode).toBe("DIRECTION_MISMATCH");
+
+    ledger.close();
+  });
+
+  it("does not block opposing-side YES candidates when prior NO submissions were finalized duplicate/irrelevant/not_accepted (FIDE Chess 0x42fdc3fb)", async () => {
+    const { dataDir, inboxDir } = createTempWorkspace();
+    const config = loadConfig({
+      dryRun: false,
+      delphiApiKey: "test-api-key",
+      dataDir,
+      inboxDir,
+      blockOpposingStance: true,
+    });
+    const ledger = new SubmissionLedger(dataDir);
+    const ADDR_CHESS = "0x42fdc3fb00000000000000000000000000000001";
+
+    // Seed prior NO submission judged as 'duplicate' (verdict='duplicate', status='judged')
+    ledger.reserveSubmissionIntent({
+      idempotencyKey: "prior-chess-dup-no",
+      marketAddress: ADDR_CHESS,
+      direction: "NO",
+      note: "Prior FIDE Chess NO note later judged duplicate",
+      links: ["https://fide.com/news/prior-dup"],
+      files: [],
+      priorYes: 0.52,
+      posteriorYes: 0.38,
+      klNats: 0.04,
+      dryRun: false,
+    });
+    ledger.updateFromRemoteSubmission("prior-chess-dup-no", {
+      id: "sub_chess_dup_no",
+      createdAt: "2026-11-26T00:00:00Z",
+      agentId: "evidence-miner-01",
+      note: "Prior FIDE Chess NO note later judged duplicate",
+      links: ["https://fide.com/news/prior-dup"],
+      files: [],
+      status: "judged",
+      markets: [
+        {
+          marketAddress: ADDR_CHESS,
+          status: "judged",
+          verdict: "duplicate",
+          reason: "Already submitted by another agent.",
+          bounty: { amount: "0", state: "none" },
+          settlementUpTo: null,
+        },
+      ],
+    });
+
+    // Also confirm getActiveStanceForMarket returns null before inbox processing
+    expect(ledger.getActiveStanceForMarket(ADDR_CHESS, false)).toBeNull();
+
+    const nowIso = new Date().toISOString();
+    const chessHtml = `<!doctype html><html><head><title>FIDE Official Tournament Update</title></head><body><article><p>FIDE official arbiter bulletin (${nowIso.slice(0, 10)}): Player withdrawal has been approved, confirmed, and enacted in the tiebreak standings today.</p></article></body></html>`;
+    let submitted = 0;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.includes("/entry-state")) {
+        return new Response(
+          JSON.stringify({ canSubmit: true, remainingOnMarket: 1, restricted: true }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("fide.com/news/breaking-yes")) {
+        return new Response(chessHtml, {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (url.includes("/v1/submissions/sub_chess_yes_accepted")) {
+        return new Response(
+          JSON.stringify({
+            id: "sub_chess_yes_accepted",
+            createdAt: nowIso,
+            agentId: "evidence-miner-01",
+            note: "FIDE update",
+            links: ["https://fide.com/news/breaking-yes"],
+            files: [],
+            status: "judged",
+            markets: [
+              {
+                marketAddress: ADDR_CHESS,
+                status: "judged",
+                verdict: "accepted",
+                reason: "Accepted.",
+                bounty: { amount: "1000000", state: "held" },
+                settlementUpTo: "2000000",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/submissions") && method === "POST") {
+        submitted += 1;
+        return new Response(
+          JSON.stringify({
+            id: "sub_chess_yes_accepted",
+            createdAt: nowIso,
+            agentId: "evidence-miner-01",
+            note: "FIDE update",
+            links: ["https://fide.com/news/breaking-yes"],
+            files: [],
+            status: "queued",
+            markets: [
+              {
+                marketAddress: ADDR_CHESS,
+                status: "queued",
+                verdict: null,
+                reason: null,
+                bounty: null,
+                settlementUpTo: null,
+              },
+            ],
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const adapter = new DelphiEvidenceAdapter({ config, ledger, fetchFn: mockFetch });
+    const inbox = new ScoutInboxAdapter({
+      config,
+      adapter,
+      ledger,
+      fetchFn: mockFetch,
+      log: () => {},
+    });
+
+    const markets: CompetitionMarket[] = [
+      ...makeSampleMarkets(),
+      {
+        address: ADDR_CHESS,
+        question: "Will FIDE tiebreak rules approve Player withdrawal YES before Dec 10, 2026?",
+        status: "open",
+        yesProbability: 0.48,
+        noProbability: 0.52,
+        forecasterYesProbability: 0.48,
+        evidenceCutoffAt: FUTURE_CUTOFF,
+        closeAt: "2099-12-15T00:00:00Z",
+        createdAt: "2026-11-24T01:00:00Z",
+        category: "sports",
+        description: null,
+        resolutionCriteria: null,
+        dataSources: [],
+        judgementPotRemainingUsdc: 30,
+        submissionCount: 0,
+        raw: {
+          address: ADDR_CHESS,
+          question: "Will FIDE tiebreak rules approve Player withdrawal YES before Dec 10, 2026?",
+          status: "open",
+          odds: { yes: 0.48, no: 0.52 },
+          forecasterProbability: 0.48,
+          evidenceCutoffAt: FUTURE_CUTOFF,
+        },
+      },
+    ];
+
+    dropPendingJson(inboxDir, "01-chess-yes-after-dup-no.json", {
+      schema: INBOX_SCHEMA_VERSION,
+      scout: 3,
+      vertical: "sports",
+      capturedAt: nowIso,
+      marketAddress: ADDR_CHESS,
+      marketQuestion:
+        "Will FIDE tiebreak rules approve Player withdrawal YES before Dec 10, 2026?",
+      baselineYes: 0.48,
+      proposedDirection: "YES",
+      whyHighKl: "FIDE official bulletin confirmed approval after prior NO duplicate.",
+      source: {
+        url: "https://fide.com/news/breaking-yes",
+        title: "FIDE Official Tournament Update",
+        sourceCategory: "primary_news",
+        publishedAt: nowIso,
+        snippet:
+          "Player withdrawal has been approved, confirmed, and enacted in the tiebreak standings today.",
+        requestMethod: "GET",
+      },
+      estimate: {
+        priorYes: 0.48,
+        posteriorYes: 0.62,
+        deltaP: 0.14,
+        klNats: 0.039,
+        requiredKl: 0.015,
+        inSweetSpot: true,
+        qualityFloorCleared: true,
+        duplicate: false,
+      },
+    } satisfies ScoutInboxCandidate);
+
+    const firstReport = await inbox.processPending({ markets });
+    expect(submitted).toBe(1);
+    expect(firstReport.accepted).toBe(1);
+    expect(firstReport.rejected).toBe(0);
+    expect(firstReport.items[0]?.reasonCode).toBe("ACCEPTED_SUBMITTED");
+
+    // Now that the queued/active YES submission exists, an opposing NO candidate MUST still be blocked
+    dropPendingJson(inboxDir, "02-chess-opposing-no-blocked.json", {
+      schema: INBOX_SCHEMA_VERSION,
+      scout: 3,
+      vertical: "sports",
+      capturedAt: nowIso,
+      marketAddress: ADDR_CHESS,
+      marketQuestion:
+        "Will FIDE tiebreak rules approve Player withdrawal YES before Dec 10, 2026?",
+      baselineYes: 0.48,
+      proposedDirection: "NO",
+      whyHighKl: "Opposing stance test.",
+      source: {
+        url: "https://fide.com/news/opposing-no",
+        title: "FIDE Official Denial",
+        sourceCategory: "primary_news",
+        publishedAt: nowIso,
+        requestMethod: "GET",
+      },
+    } satisfies ScoutInboxCandidate);
+
+    const secondReport = await inbox.processPending({ markets });
+    expect(secondReport.rejected).toBe(1);
+    expect(secondReport.items[0]?.reasonCode).toBe("OPPOSING_STANCE_BLOCKED");
+
+    ledger.close();
+  });
 });

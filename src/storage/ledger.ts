@@ -749,6 +749,39 @@ export class SubmissionLedger {
     return rows.map((r) => this.mapSubmissionRow(r));
   }
 
+  private static readonly SLOT_CONSUMING_SUBMISSIONS_SQL = `(
+    (
+      LOWER(TRIM(status)) IN ('pending_send', 'dry_run', 'pending', 'queued', 'judging', 'accepted')
+      AND LOWER(TRIM(COALESCE(verdict, ''))) NOT IN ('duplicate', 'irrelevant', 'not_accepted', 'rejected', 'failed', 'unmatched')
+    )
+    OR (
+      LOWER(TRIM(status)) = 'judged'
+      AND LOWER(TRIM(COALESCE(verdict, ''))) IN ('accepted', 'dry_run_accepted')
+    )
+  )`;
+
+  /**
+   * Count per-market submissions that consume a slot on Delphi (accepted or pending/in-flight).
+   * Finalized 'duplicate' and 'not_accepted' verdicts (plus rejected/failed/unmatched rows)
+   * do NOT consume remote remainingOnMarket and must not locally block breaking catalysts.
+   */
+  countSlotConsumingSubmissions(opts: {
+    marketAddress: string;
+    includeDryRun?: boolean;
+  }): number {
+    const clauses: string[] = [
+      "market_address = ?",
+      SubmissionLedger.SLOT_CONSUMING_SUBMISSIONS_SQL,
+    ];
+    if (!opts.includeDryRun) {
+      clauses.push("dry_run = 0");
+    }
+    const row = this.db
+      .prepare(`SELECT COUNT(*) as c FROM submissions WHERE ${clauses.join(" AND ")}`)
+      .get(opts.marketAddress.toLowerCase()) as { c: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
   getExistingEvidenceForMarket(
     marketAddress: string,
     includeDryRun = false,
@@ -767,20 +800,29 @@ export class SubmissionLedger {
   /**
    * Returns our active directional stance on a market so we never self-cancel
    * by submitting opposing evidence on both sides of the same market.
+   * Only slot-consuming / active verdicts (pending_send, dry_run, pending, queued,
+   * judging, accepted, or judged with accepted/dry_run_accepted) count; finalized
+   * duplicate, irrelevant, not_accepted, unmatched, rejected, and failed rows
+   * never lock a market's stance.
    */
   getActiveStanceForMarket(
     marketAddress: string,
     includeDryRun = false,
   ): EvidenceDirection | null {
-    const subs = this.listSubmissions({ marketAddress, includeDryRun }).filter(
-      (s) =>
-        s.direction !== "NEUTRAL" &&
-        s.status !== "rejected" &&
-        s.status !== "failed" &&
-        s.status !== "unmatched",
-    );
-    if (subs.length === 0) return null;
-    return subs[0]!.direction;
+    const clauses: string[] = [
+      "market_address = ?",
+      "UPPER(TRIM(direction)) IN ('YES', 'NO')",
+      SubmissionLedger.SLOT_CONSUMING_SUBMISSIONS_SQL,
+    ];
+    if (!includeDryRun) {
+      clauses.push("dry_run = 0");
+    }
+    const row = this.db
+      .prepare(
+        `SELECT UPPER(TRIM(direction)) as direction FROM submissions WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(marketAddress.toLowerCase()) as { direction: EvidenceDirection } | undefined;
+    return row?.direction ?? null;
   }
 
   getEligibilityProgress(includeDryRun = false): EligibilityProgress {

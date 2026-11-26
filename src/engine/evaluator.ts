@@ -35,6 +35,26 @@ const NO_CUES = [
   "pause", "paused", "blocked", "withdrawn", "dismissed", "lower", "unlikely",
 ];
 
+export const BREAKING_CATALYST_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const BREAKING_CATALYST_FUTURE_SKEW_MS = 5 * 60 * 1000;
+export const BREAKING_CATALYST_MIN_DELTA_P = 0.08;
+export const BREAKING_CATALYST_MIN_KL_NATS = 0.015;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+
+export interface ScoutCatalystEstimateHint {
+  proposedDirection: EvidenceDirection;
+  priorYes?: number;
+  posteriorYes?: number;
+  deltaP?: number;
+  klNats?: number;
+  requiredKl?: number;
+  inSweetSpot?: boolean;
+  qualityFloorCleared?: boolean;
+  duplicate?: boolean;
+  publishedAt?: string | null;
+  nowMs?: number;
+}
+
 export interface LlmAnalysisOutput {
   direction: EvidenceDirection;
   posteriorYes: number;
@@ -176,6 +196,7 @@ export function evaluateDeterministicBeliefShift(opts: {
   minProbShift: number;
   minYesOdds: number;
   maxYesOdds: number;
+  scoutCatalyst?: ScoutCatalystEstimateHint;
 }): BeliefEvaluation {
   const priorYes = clampProb(
     opts.market.forecasterYesProbability ?? opts.market.yesProbability,
@@ -238,13 +259,41 @@ export function evaluateDeterministicBeliefShift(opts: {
     }
     const totalCues = yesScore + noScore;
     const netPolarity = totalCues > 0 ? (yesScore - noScore) / totalCues : 0;
-    rawLogOddsDelta =
+    const cueLogOddsDelta =
       netPolarity *
       (0.55 + 0.55 * avgRelevance) *
       avgAuthority *
       Math.min(1, 0.5 + topSources.length * 0.2);
+    rawLogOddsDelta = cueLogOddsDelta;
 
-    if (
+    const inSweetSpotForCatalyst =
+      priorYes >= opts.minYesOdds && priorYes <= opts.maxYesOdds;
+    const requiredKlForCatalyst = inSweetSpotForCatalyst
+      ? opts.minKlNats
+      : opts.minKlNats * 2.5;
+    const detOpposesScout =
+      opts.scoutCatalyst !== undefined &&
+      totalCues > 0 &&
+      Math.abs(netPolarity) >= 0.25 &&
+      (netPolarity > 0 ? "YES" : "NO") !== opts.scoutCatalyst.proposedDirection;
+
+    const breakingCatalystDelta = resolveVerifiedBreakingCatalystLogOddsDelta({
+      priorYes,
+      detCueLogOddsDelta: cueLogOddsDelta,
+      detTotalCues: totalCues,
+      detOpposesScout,
+      requiredKl: requiredKlForCatalyst,
+      minProbShift: opts.minProbShift,
+      primary: topSources[0]!,
+      hint: opts.scoutCatalyst,
+    });
+
+    if (breakingCatalystDelta !== null) {
+      rawLogOddsDelta = breakingCatalystDelta;
+      rationaleParts.push(
+        `Fresh verified breaking-catalyst primary source (<24h, HTTP 200, SHA-256 ${topSources[0]!.contentSha256.slice(0, 12)}) supports ${opts.scoutCatalyst!.proposedDirection} (${topSources.map((s) => new URL(s.canonicalUrl).hostname).join(", ")}).`,
+      );
+    } else if (
       Math.abs(rawLogOddsDelta) < 0.08 &&
       avgRelevance >= 0.3 &&
       topSources[0]!.structuredMetrics.length > 0
@@ -299,6 +348,114 @@ export function evaluateDeterministicBeliefShift(opts: {
       ? undefined
       : `Expected shift below threshold (KL=${klNats.toFixed(4)} < ${requiredKl.toFixed(4)} or |dP|=${Math.abs(deltaP).toFixed(3)} < ${opts.minProbShift})`,
   };
+}
+
+/**
+ * Honors/blends a verified scout breaking-catalyst estimate when deterministic English cues
+ * or threshold regexes under-score foreign-language or qualitative `primary_news` items.
+ * Strictly fails closed unless (a) publishedAt < 24h old, (b) live HTTP 200 + SHA-256 verified,
+ * and (c) scout estimate clears |dP| >= 0.08 and klNats >= 0.015 without counter-evidence.
+ */
+function resolveVerifiedBreakingCatalystLogOddsDelta(opts: {
+  priorYes: number;
+  detCueLogOddsDelta: number;
+  detTotalCues: number;
+  detOpposesScout: boolean;
+  requiredKl: number;
+  minProbShift: number;
+  primary: VerifiedSource;
+  hint?: ScoutCatalystEstimateHint;
+}): number | null {
+  const { hint, primary, priorYes } = opts;
+  if (!hint) return null;
+  if (hint.proposedDirection !== "YES" && hint.proposedDirection !== "NO") return null;
+  if (hint.duplicate === true || hint.qualityFloorCleared === false) return null;
+  if (opts.detOpposesScout) return null;
+
+  // (b) Require verified HTTP 200 + valid SHA-256 digest + non-empty fetchable body
+  if (primary.httpStatus !== 200) return null;
+  if (!SHA256_HEX_RE.test(primary.contentSha256)) return null;
+  if (primary.normalizedText.trim().length < 40) return null;
+  const fetchableOrAttached =
+    primary.judgeFetchability.fetchable ||
+    (primary.judgeFetchability.needsExcerptAndAttachment &&
+      primary.attachmentCandidate !== null);
+  if (!fetchableOrAttached) return null;
+
+  // (a) Require explicit fresh publishedAt strictly < 24h old
+  const publishedIso = hint.publishedAt ?? primary.publishedAt;
+  if (!publishedIso) return null;
+  const publishedMs = Date.parse(publishedIso);
+  if (!Number.isFinite(publishedMs)) return null;
+  const nowMs = hint.nowMs ?? Date.now();
+  const ageMs = nowMs - publishedMs;
+  if (ageMs < -BREAKING_CATALYST_FUTURE_SKEW_MS || ageMs >= BREAKING_CATALYST_MAX_AGE_MS) {
+    return null;
+  }
+
+  // (c) Require explicit scout estimate clearing |dP| >= 0.08 & klNats >= 0.015 in proposed direction
+  if (
+    hint.deltaP === undefined ||
+    !Number.isFinite(hint.deltaP) ||
+    Math.abs(hint.deltaP) < BREAKING_CATALYST_MIN_DELTA_P
+  ) {
+    return null;
+  }
+  if (
+    hint.klNats === undefined ||
+    !Number.isFinite(hint.klNats) ||
+    hint.klNats < BREAKING_CATALYST_MIN_KL_NATS
+  ) {
+    return null;
+  }
+  const dirSign = hint.proposedDirection === "YES" ? 1 : -1;
+  if (hint.deltaP * dirSign <= 0) return null;
+
+  const absEstDelta = Math.abs(hint.deltaP);
+  let scoutTargetPosterior = clampProb(priorYes + hint.deltaP);
+  if (hint.posteriorYes !== undefined) {
+    if (!Number.isFinite(hint.posteriorYes) || hint.posteriorYes <= 0 || hint.posteriorYes >= 1) {
+      return null;
+    }
+    if (
+      hint.priorYes !== undefined &&
+      Number.isFinite(hint.priorYes) &&
+      (hint.posteriorYes - hint.priorYes) * dirSign <= 0
+    ) {
+      return null;
+    }
+    const clampedPosterior = clampProb(hint.posteriorYes);
+    scoutTargetPosterior =
+      dirSign > 0
+        ? Math.min(clampedPosterior, clampProb(priorYes + absEstDelta))
+        : Math.max(clampedPosterior, clampProb(priorYes - absEstDelta));
+  }
+
+  if (Math.abs(scoutTargetPosterior - priorYes) < BREAKING_CATALYST_MIN_DELTA_P) {
+    return null;
+  }
+
+  const scoutLogOddsDelta = logOdds(scoutTargetPosterior) - logOdds(priorYes);
+  if (scoutLogOddsDelta * dirSign <= 0) return null;
+
+  // Never downgrade a deterministic cue evaluation that already points stronger in the same direction
+  const cappedDet = Math.max(-2.2, Math.min(2.2, opts.detCueLogOddsDelta));
+  const cappedScout = Math.max(-2.2, Math.min(2.2, scoutLogOddsDelta));
+  if (cappedDet * dirSign >= cappedScout * dirSign && cappedDet * dirSign > 0) {
+    return null;
+  }
+
+  // When zero English cues matched (e.g., foreign-language / qualitative news), honor scout shift directly;
+  // when same-direction English cues exist, blend (85/15) with a safe floor at scoutLogOddsDelta if needed to clear gate.
+  if (opts.detTotalCues === 0 || opts.detCueLogOddsDelta * dirSign <= 0) {
+    return scoutLogOddsDelta;
+  }
+  const blendedDelta = 0.85 * scoutLogOddsDelta + 0.15 * opts.detCueLogOddsDelta;
+  const blendedPosterior = clampProb(sigmoid(logOdds(priorYes) + Math.max(-2.2, Math.min(2.2, blendedDelta))));
+  const blendedCleared =
+    Math.abs(blendedPosterior - priorYes) >= Math.max(opts.minProbShift, BREAKING_CATALYST_MIN_DELTA_P) &&
+    bernoulliKlDivergence(blendedPosterior, priorYes) >= opts.requiredKl;
+  return blendedCleared ? blendedDelta : scoutLogOddsDelta;
 }
 
 /**
@@ -526,6 +683,7 @@ export async function evaluateAndComposeEvidence(opts: {
   sources: VerifiedSource[];
   seenHashes?: SeenEvidenceHashRecord[];
   simhashThreshold?: number;
+  scoutCatalyst?: ScoutCatalystEstimateHint;
   fetchFn?: typeof fetch;
 }): Promise<ComposedEvidence | null> {
   if (opts.sources.length === 0) return null;
@@ -538,6 +696,7 @@ export async function evaluateAndComposeEvidence(opts: {
     minProbShift: opts.config.minProbabilityShift,
     minYesOdds: opts.config.minYesOdds,
     maxYesOdds: opts.config.maxYesOdds,
+    scoutCatalyst: opts.scoutCatalyst,
   });
 
   const llmOutput = await runOptionalLlmAnalyst({

@@ -88,7 +88,7 @@ export function rankMarkets(input: RankMarketsInput): RankedMarket[] {
     const addr = market.address.toLowerCase();
     const entryState = input.entryStates?.get(addr) ?? null;
     if (entryState) {
-      if (!entryState.canSubmit || entryState.restricted || entryState.remainingOnMarket <= 0) {
+      if (!entryState.canSubmit || entryState.remainingOnMarket <= 0) {
         continue;
       }
     }

@@ -176,4 +176,199 @@ describe("Calibrated LMSR belief-shift evaluator & structured evidence composer"
     expect(composed!.verifiedQuotes).toHaveLength(1);
     expect(composed!.verifiedQuotes[0]!.quote).toContain("$61.40 billion");
   });
+
+  it("honors verified fresh (<24h) breaking-catalyst estimates on foreign/primary_news while failing closed on stale/weak/counter evidence", () => {
+    const config = loadConfig({ dryRun: true, llmProvider: "none" });
+    const nowMs = Date.parse("2026-11-26T09:00:00.000Z");
+    const freshPublishedAt = "2026-11-26T08:45:49.000Z";
+    const stalePublishedAt = "2026-11-25T07:00:00.000Z";
+
+    const franceMarket: CompetitionMarket = {
+      ...sampleMarket,
+      address: "0x10f7f232cf20f579ef3929d699e49e8ffd4c1e94",
+      question: "Will France invoke Article 49.3 on the 2027 PLFSS between Nov 28 and Dec 11, 2026?",
+      yesProbability: 0.418946,
+      noProbability: 0.581054,
+      forecasterYesProbability: 0.418946,
+      category: "votes_government",
+      dataSources: [],
+    };
+
+    const frenchPrimaryNews: VerifiedSource = {
+      originalUrl: "https://lcp.fr/actualites/info-lcp-plfss-cmp",
+      canonicalUrl: "https://lcp.fr/actualites/info-lcp-plfss-cmp",
+      title: "INFO LCP - Budget de la Secu: echec de la reunion de conciliation",
+      sourceCategory: "primary_news",
+      publishedAt: freshPublishedAt,
+      fetchedAt: "2026-11-26T08:49:42.000Z",
+      httpStatus: 200,
+      contentType: "text/html",
+      contentSha256: "b".repeat(64),
+      normalizedText:
+        "Pas d'accord entre deputes et senateurs sur le projet de loi de financement de la Securite sociale (PLFSS) pour l'annee prochaine. La commission mixte paritaire n'a pas permis de trouver un compromis.",
+      verifiedQuotes: [
+        "Pas d'accord entre deputes et senateurs sur le projet de loi de financement de la Securite sociale (PLFSS) pour l'annee prochaine.",
+      ],
+      structuredMetrics: [
+        {
+          label: "PLFSS 2027 joint committee outcome",
+          value: "no agreement",
+          unit: "qualitative",
+          date: "2026-11-26",
+          observedAtUtc: freshPublishedAt,
+        },
+      ],
+      authorityScore: 0.72,
+      relevanceScore: 1,
+      judgeFetchability: {
+        fetchable: true,
+        httpStatus: 200,
+        contentType: "text/html",
+        visibleTextLength: 210,
+        isPdf: false,
+        blockedReason: null,
+        needsExcerptAndAttachment: false,
+      },
+      attachmentCandidate: null,
+    };
+
+    // Baseline without scoutCatalyst reproduces the ~0.0461 / KL 0.0043 heuristic under-weighting
+    const baselineOnly = evaluateDeterministicBeliefShift({
+      market: franceMarket,
+      sources: [frenchPrimaryNews],
+      minKlNats: config.minExpectedKlNats,
+      minProbShift: config.minProbabilityShift,
+      minYesOdds: config.minYesOdds,
+      maxYesOdds: config.maxYesOdds,
+    });
+    expect(baselineOnly.meetsThreshold).toBe(false);
+    expect(Math.abs(baselineOnly.deltaP)).toBeLessThan(0.05);
+    expect(baselineOnly.klDivergenceNats).toBeLessThan(0.015);
+
+    // Fresh (<24h), HTTP 200 + SHA-256 verified, and explicit estimate (|dP|>=0.08, kl>=0.015) clears gate
+    const honored = evaluateDeterministicBeliefShift({
+      market: franceMarket,
+      sources: [frenchPrimaryNews],
+      minKlNats: config.minExpectedKlNats,
+      minProbShift: config.minProbabilityShift,
+      minYesOdds: config.minYesOdds,
+      maxYesOdds: config.maxYesOdds,
+      scoutCatalyst: {
+        proposedDirection: "YES",
+        priorYes: 0.418946,
+        posteriorYes: 0.51,
+        deltaP: 0.091,
+        klNats: 0.0168,
+        publishedAt: freshPublishedAt,
+        nowMs,
+      },
+    });
+    expect(honored.meetsThreshold).toBe(true);
+    expect(honored.direction).toBe("YES");
+    expect(honored.deltaP).toBeGreaterThanOrEqual(0.08);
+    expect(honored.klDivergenceNats).toBeGreaterThanOrEqual(0.015);
+
+    // Negative controls: stale >= 24h, non-200 HTTP, weak estimate, spoofed out-of-band KL, counter-cues
+    const staleEval = evaluateDeterministicBeliefShift({
+      market: franceMarket,
+      sources: [{ ...frenchPrimaryNews, publishedAt: stalePublishedAt }],
+      minKlNats: config.minExpectedKlNats,
+      minProbShift: config.minProbabilityShift,
+      minYesOdds: config.minYesOdds,
+      maxYesOdds: config.maxYesOdds,
+      scoutCatalyst: {
+        proposedDirection: "YES",
+        priorYes: 0.418946,
+        posteriorYes: 0.51,
+        deltaP: 0.091,
+        klNats: 0.0168,
+        publishedAt: stalePublishedAt,
+        nowMs,
+      },
+    });
+    expect(staleEval.meetsThreshold).toBe(false);
+
+    const non200Eval = evaluateDeterministicBeliefShift({
+      market: franceMarket,
+      sources: [{ ...frenchPrimaryNews, httpStatus: 403 }],
+      minKlNats: config.minExpectedKlNats,
+      minProbShift: config.minProbabilityShift,
+      minYesOdds: config.minYesOdds,
+      maxYesOdds: config.maxYesOdds,
+      scoutCatalyst: {
+        proposedDirection: "YES",
+        priorYes: 0.418946,
+        posteriorYes: 0.51,
+        deltaP: 0.091,
+        klNats: 0.0168,
+        publishedAt: freshPublishedAt,
+        nowMs,
+      },
+    });
+    expect(non200Eval.meetsThreshold).toBe(false);
+
+    const weakEstimateEval = evaluateDeterministicBeliefShift({
+      market: franceMarket,
+      sources: [frenchPrimaryNews],
+      minKlNats: config.minExpectedKlNats,
+      minProbShift: config.minProbabilityShift,
+      minYesOdds: config.minYesOdds,
+      maxYesOdds: config.maxYesOdds,
+      scoutCatalyst: {
+        proposedDirection: "YES",
+        priorYes: 0.418946,
+        posteriorYes: 0.48,
+        deltaP: 0.061,
+        klNats: 0.0168,
+        publishedAt: freshPublishedAt,
+        nowMs,
+      },
+    });
+    expect(weakEstimateEval.meetsThreshold).toBe(false);
+
+    const spoofedOutOfBandEval = evaluateDeterministicBeliefShift({
+      market: { ...franceMarket, yesProbability: 0.9, forecasterYesProbability: 0.9 },
+      sources: [frenchPrimaryNews],
+      minKlNats: config.minExpectedKlNats,
+      minProbShift: config.minProbabilityShift,
+      minYesOdds: config.minYesOdds,
+      maxYesOdds: config.maxYesOdds,
+      scoutCatalyst: {
+        proposedDirection: "NO",
+        priorYes: 0.9,
+        posteriorYes: 0.82,
+        deltaP: -0.08,
+        klNats: 0.05, // true kl(0.82, 0.90) = 0.0295 < 0.0375 out-of-band
+        publishedAt: freshPublishedAt,
+        nowMs,
+      },
+    });
+    expect(spoofedOutOfBandEval.meetsThreshold).toBe(false);
+
+    const counterCueEval = evaluateDeterministicBeliefShift({
+      market: franceMarket,
+      sources: [
+        {
+          ...frenchPrimaryNews,
+          title: "Proposal rejected, denied, and cancelled after failed vote",
+          normalizedText:
+            "The parliament committee proposal was rejected, denied, postponed, and cancelled outright.",
+        },
+      ],
+      minKlNats: config.minExpectedKlNats,
+      minProbShift: config.minProbabilityShift,
+      minYesOdds: config.minYesOdds,
+      maxYesOdds: config.maxYesOdds,
+      scoutCatalyst: {
+        proposedDirection: "YES",
+        priorYes: 0.418946,
+        posteriorYes: 0.51,
+        deltaP: 0.091,
+        klNats: 0.0168,
+        publishedAt: freshPublishedAt,
+        nowMs,
+      },
+    });
+    expect(counterCueEval.direction).toBe("NO");
+  });
 });

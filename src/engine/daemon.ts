@@ -529,8 +529,10 @@ export class EvidenceMiningDaemon {
       const addr = m.address.toLowerCase();
       existingCountByMarket.set(
         addr,
-        this.ledger.listSubmissions({ marketAddress: addr, includeDryRun: this.config.dryRun })
-          .length,
+        this.ledger.countSlotConsumingSubmissions({
+          marketAddress: addr,
+          includeDryRun: this.config.dryRun,
+        }),
       );
       activeStanceByMarket.set(
         addr,

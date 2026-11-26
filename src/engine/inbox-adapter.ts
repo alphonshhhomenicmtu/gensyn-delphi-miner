@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { EntryState, EvidenceLimits } from "@gensyn-ai/gensyn-delphi-sdk";
+import type { EntryState, EvidenceLimits, Submission } from "@gensyn-ai/gensyn-delphi-sdk";
 import type { MinerConfig } from "../config.js";
 import type {
   CompetitionMarket,
@@ -35,6 +35,7 @@ import {
 import {
   buildDeterministicIdempotencyKey,
   evaluateAndComposeEvidence,
+  type ScoutCatalystEstimateHint,
 } from "./evaluator.js";
 import { checkEvidenceDeduplication } from "./dedup.js";
 import {
@@ -733,6 +734,19 @@ function serializeComposedForDlq(composed: ComposedEvidence): {
   };
 }
 
+function consumesMarketSlot(sub: Submission, dryRun: boolean): boolean {
+  if (dryRun) return true;
+  const status = sub.status.trim().toLowerCase();
+  if (status === "rejected" || status === "failed" || status === "unmatched") {
+    return false;
+  }
+  if (status === "judged") {
+    const verdict = sub.markets[0]?.verdict?.trim().toLowerCase() ?? "";
+    return verdict === "accepted" || verdict === "dry_run_accepted";
+  }
+  return true;
+}
+
 function mapDedupMethodToReasonCode(
   method: string,
   reason: string,
@@ -1153,19 +1167,24 @@ export class ScoutInboxAdapter {
         }
       }
 
-      const localSubCount = this.ledger.listSubmissions({
+      const localSubCount = this.ledger.countSlotConsumingSubmissions({
         marketAddress: marketAddr,
         includeDryRun: this.config.dryRun,
-      }).length;
+      });
       const localRemaining = Math.max(0, INBOX_MAX_SLOTS_PER_MARKET - localSubCount);
       const effectiveRemaining = entryState
         ? Math.min(entryState.remainingOnMarket, localRemaining)
         : localRemaining;
 
-      if (
-        (entryState && (!entryState.canSubmit || entryState.restricted)) ||
-        effectiveRemaining <= 0
-      ) {
+      if (entryState && !entryState.canSubmit && effectiveRemaining > 0) {
+        report.deferred += 1;
+        this.log(
+          `[inbox] Hourly submission limit exhausted for ${fileName} (remainingOnMarket=${entryState.remainingOnMarket}); deferred in inbox/pending for next hour.`,
+        );
+        continue;
+      }
+
+      if (effectiveRemaining <= 0) {
         finalizeReject(
           pendingPath,
           fileName,
@@ -1349,12 +1368,30 @@ export class ScoutInboxAdapter {
         includeDryRun: this.config.dryRun,
       });
 
+      const scoutCatalyst: ScoutCatalystEstimateHint | undefined = candidate.estimate
+        ? {
+            proposedDirection: candidate.proposedDirection,
+            priorYes: candidate.estimate.priorYes,
+            posteriorYes: candidate.estimate.posteriorYes,
+            deltaP: candidate.estimate.deltaP,
+            klNats: candidate.estimate.klNats,
+            requiredKl: candidate.estimate.requiredKl,
+            inSweetSpot: candidate.estimate.inSweetSpot,
+            qualityFloorCleared: candidate.estimate.qualityFloorCleared,
+            duplicate: candidate.estimate.duplicate,
+            publishedAt:
+              candidate.source.publishedAt ?? verifiedPrimary.publishedAt ?? null,
+            nowMs: this.nowFn(),
+          }
+        : undefined;
+
       const rawComposed = await evaluateAndComposeEvidence({
         config: this.config,
         market,
         sources: verifiedSources,
         seenHashes,
         simhashThreshold: INBOX_SIMHASH_MAX_HAMMING,
+        scoutCatalyst,
         fetchFn: this.fetchFn,
       });
 
@@ -1576,8 +1613,8 @@ export class ScoutInboxAdapter {
           dryRun: this.config.dryRun,
         });
 
-        // Update cached remaining slots in memory so same-batch items respect the 3-slot cap
-        if (entryState) {
+        // Update cached remaining slots in memory only when the submission actually consumed a slot
+        if (entryState && consumesMarketSlot(finalSub, this.config.dryRun)) {
           entryState.remainingOnMarket = Math.max(0, entryState.remainingOnMarket - 1);
           if (entryState.remainingOnMarket <= 0) {
             entryState.canSubmit = false;
