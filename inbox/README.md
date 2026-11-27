@@ -10,6 +10,8 @@ Single-writer handoff directory for the 8 Win-4 Grok Fast X-scouts feeding candi
 
 ## Enforcement Gates (Single-Writer Daemon)
 
+Valid candidates drain by descending optional numeric `priority` (default `0`), then descending `estimate.klNats` (missing estimates last within the same priority), then ascending filename. These hints affect scheduling only; verification and KL gates still apply. Invalid files follow valid candidates and still receive rejection receipts when processed.
+
 1. Strict JSON & `delphi-scout-candidate/1` Zod schema validation.
 2. Compliance check (prompt injection / PII rejection).
 3. Non-steering & factual-conciseness gate (`JUDGE_STEERING_VIOLATION`, `FACTUAL_CONCISENESS_VIOLATION`, `DISALLOWED_PREDICTION_MARKET_SOURCE`): blocks any judge-steering / verdict-directing / probability-prescribing phrasing (e.g., "therefore bet YES", "probability should be X%", "so Yes", "resolve YES", addressing the judge), rejects bloated dumps (`snippet > 600` chars or `> 4` sentences) and "nothing changed" / already-priced boilerplate, rejects odds from other prediction markets, and ensures outgoing notes state one concise verified fact (`<= 1200` chars) with at most 3 total items (`note + links[] + files[] <= 3`).

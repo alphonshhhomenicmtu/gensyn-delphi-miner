@@ -295,6 +295,34 @@ describe("Grok-8x File-Based Scout Inbox Adapter", () => {
     }
   });
 
+  it.each([
+    { first: { estimate: { klNats: 0.02 } }, last: { estimate: { klNats: 0.09 } }, winner: "z.json" },
+    { first: { estimate: { klNats: 0.09 } }, last: { priority: 1, estimate: { klNats: 0.02 } }, winner: "z.json" },
+    { first: { estimate: { klNats: 0.06 } }, last: { estimate: { klNats: 0.06 } }, winner: "a.json" },
+    { first: {}, last: { estimate: { klNats: 0.06 } }, winner: "z.json" },
+    { first: {}, last: {}, winner: "a.json" },
+  ])("uses priority, estimated KL and filename for a one-slot drain (%#)", async ({ first, last, winner }) => {
+    const { dataDir, inboxDir } = createTempWorkspace();
+    const config = loadConfig({ dryRun: true, dataDir, inboxDir });
+    const ledger = new SubmissionLedger(dataDir, { inMemory: true });
+    try {
+      const mockFetch: typeof fetch = async () =>
+        new Response(SPORTS_HTML_BODY, { headers: { "content-type": "text/html" } });
+      const adapter = new DelphiEvidenceAdapter({ config, ledger, fetchFn: mockFetch });
+      const inbox = new ScoutInboxAdapter({ config, adapter, ledger, fetchFn: mockFetch, log: () => {} });
+      const lastPath = dropPendingJson(inboxDir, "z.json", { ...makeSportsCandidate(), ...last });
+      const firstPath = dropPendingJson(inboxDir, "a.json", { ...makeSportsCandidate(), ...first });
+
+      const report = await inbox.processPending({ markets: makeSampleMarkets(), maxSubmissions: 1 });
+      expect(report).toMatchObject({ pendingFound: 2, accepted: 1, deferred: 1 });
+      expect(report.items.map((item) => item.fileName)).toEqual([winner]);
+      expect(fs.existsSync(firstPath)).toBe(winner !== "a.json");
+      expect(fs.existsSync(lastPath)).toBe(winner !== "z.json");
+    } finally {
+      ledger.close();
+    }
+  });
+
   it("ingests valid scout JSON in dry-run, moves atomically to inbox/accepted/ with receipt, and never leaks radar x.com URL", async () => {
     const { dataDir, inboxDir } = createTempWorkspace();
     const config = loadConfig({ dryRun: true, dataDir, inboxDir });

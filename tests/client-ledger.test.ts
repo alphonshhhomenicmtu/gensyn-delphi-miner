@@ -43,6 +43,57 @@ function sampleEvidence(idempotencyKey = "11111111-1111-4111-a111-111111111111")
 }
 
 describe("DelphiEvidenceAdapter & SubmissionLedger", () => {
+  it("reconciles only exact live terminal keys, including rows not due for retry", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-dlq-terminal-"));
+    const ledger = new SubmissionLedger(tmpDir, { inMemory: true });
+    const future = "2099-01-01T00:00:00.000Z";
+    const past = "2020-01-01T00:00:00.000Z";
+    try {
+      const marketAddress = "0xabc123";
+      const rows = [
+        { key: "judged", status: "judged", nextRetryAt: future, expected: "succeeded" },
+        { key: "rejected", status: "rejected", nextRetryAt: past, expected: "succeeded" },
+        { key: "still-queued", status: "queued", nextRetryAt: past, expected: "pending" },
+        { key: "retryable-failure", status: "failed", nextRetryAt: past, expected: "pending" },
+        { key: "unmatched-key", status: null, nextRetryAt: past, expected: "pending" },
+        { key: "dry-run", status: "judged", dryRun: true, nextRetryAt: past, expected: "pending" },
+      ] as const;
+      for (const row of rows) {
+        const dryRun = "dryRun" in row && row.dryRun;
+        if (row.status) {
+          ledger.reserveSubmissionIntent({
+            idempotencyKey: row.key, marketAddress, direction: "YES",
+            note: "Sample evidence", links: [], files: [],
+            priorYes: 0.5, posteriorYes: 0.6, klNats: 0.02, dryRun,
+          });
+          ledger.updateFromRemoteSubmission(row.key, {
+            id: `sub_${row.key}`, agentId: "test", createdAt: past,
+            status: row.status, note: "", links: [], files: [], markets: [],
+          });
+        }
+        ledger.enqueueDeadLetter({
+          idempotencyKey: row.key, marketAddress, payloadJson: "{}", attachmentsJson: "[]",
+          errorMessage: "Timed out waiting for judgment", nextRetryAt: row.nextRetryAt,
+        });
+      }
+
+      ledger.reconcileTerminalDeadLetters();
+      for (const row of rows) {
+        expect(ledger.getDeadLetterByIdempotencyKey(row.key)).toMatchObject({
+          status: row.expected, attemptCount: 1, nextRetryAt: row.nextRetryAt,
+        });
+      }
+      expect(ledger.listDueDeadLetters().map((row) => row.idempotencyKey).sort()).toEqual([
+        "dry-run", "retryable-failure", "still-queued", "unmatched-key",
+      ]);
+      ledger.reconcileTerminalDeadLetters();
+      expect(ledger.getDeadLetterStats()).toMatchObject({ succeeded: 2, pending: 4 });
+    } finally {
+      ledger.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("reuses the exact persisted Idempotency-Key across transient network timeouts", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-miner-test-"));
     const ledger = new SubmissionLedger(tmpDir);

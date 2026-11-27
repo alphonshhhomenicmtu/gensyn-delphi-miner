@@ -145,6 +145,7 @@ export const ScoutInboxCandidateSchema = z.object({
   marketQuestion: z.string().trim().min(10).max(500),
   baselineYes: z.number().gt(0).lt(1),
   proposedDirection: z.enum(["YES", "NO"]),
+  priority: z.number().finite().optional(),
   whyHighKl: z.string().trim().min(10).max(1200),
   primaryUrl: z.string().trim().url().optional(),
   additionalUrls: z.array(z.string().trim().url()).max(2).optional(),
@@ -170,7 +171,7 @@ export const ScoutInboxCandidateSchema = z.object({
       priorYes: z.number().optional(),
       posteriorYes: z.number().optional(),
       deltaP: z.number().optional(),
-      klNats: z.number().optional(),
+      klNats: z.number().finite().optional(),
       requiredKl: z.number().optional(),
       inSweetSpot: z.boolean().optional(),
       qualityFloorCleared: z.boolean().optional(),
@@ -324,7 +325,48 @@ export function listPendingInboxFiles(inboxDir: string): string[] {
     .readdirSync(dirs.pending, { withFileTypes: true })
     .filter((entry) => entry.isFile() && isCandidateJsonFile(entry.name))
     .map((entry) => entry.name)
-    .sort((a, b) => a.localeCompare(b));
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+type PendingInboxCandidate =
+  | { fileName: string; candidate: ScoutInboxCandidate }
+  | { fileName: string; reasonCode: "INVALID_JSON" | "SCHEMA_VALIDATION_FAILED"; detail: string };
+
+function readPendingInboxCandidate(pendingDir: string, fileName: string): PendingInboxCandidate {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(path.join(pendingDir, fileName), "utf8"));
+  } catch (err) {
+    return {
+      fileName,
+      reasonCode: "INVALID_JSON",
+      detail: `Failed to parse candidate JSON: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const parsed = ScoutInboxCandidateSchema.safeParse(raw);
+  if (parsed.success) return { fileName, candidate: parsed.data };
+
+  const issues = parsed.error.issues
+    .slice(0, 4)
+    .map((i) => `${i.path.join(".") || "root"}: ${i.message}`)
+    .join("; ");
+  return {
+    fileName,
+    reasonCode: "SCHEMA_VALIDATION_FAILED",
+    detail: `Candidate failed schema ${INBOX_SCHEMA_VERSION}: ${issues}`,
+  };
+}
+
+function compareInboxCandidates(a: PendingInboxCandidate, b: PendingInboxCandidate): number {
+  if (!("candidate" in a)) return "candidate" in b ? 1 : 0;
+  if (!("candidate" in b)) return -1;
+  const priorityDiff = (b.candidate.priority ?? 0) - (a.candidate.priority ?? 0);
+  if (priorityDiff !== 0) return priorityDiff;
+
+  const aKl = a.candidate.estimate?.klNats ?? -Infinity;
+  const bKl = b.candidate.estimate?.klNats ?? -Infinity;
+  return aKl === bKl ? 0 : aKl > bKl ? -1 : 1;
 }
 
 export function getInboxQueueStats(inboxDir: string): InboxQueueStats {
@@ -987,8 +1029,13 @@ export class ScoutInboxAdapter {
       });
     };
 
-    for (let idx = 0; idx < pendingFiles.length; idx += 1) {
-      const fileName = pendingFiles[idx]!;
+    // Scheduling hints do not bypass the gates below; stable sort keeps filename ties.
+    const pendingCandidates = pendingFiles
+      .map((fileName) => readPendingInboxCandidate(dirs.pending, fileName))
+      .sort(compareInboxCandidates);
+    for (let idx = 0; idx < pendingCandidates.length; idx += 1) {
+      const item = pendingCandidates[idx]!;
+      const { fileName } = item;
       const pendingPath = path.join(dirs.pending, fileName);
 
       if (opts.signal?.aborted) {
@@ -1024,38 +1071,13 @@ export class ScoutInboxAdapter {
         continue;
       }
 
-      // 1. Parse raw JSON
-      let parsedRaw: unknown;
-      try {
-        const rawText = fs.readFileSync(pendingPath, "utf8");
-        parsedRaw = JSON.parse(rawText);
-      } catch (err) {
-        finalizeReject(
-          pendingPath,
-          fileName,
-          "INVALID_JSON",
-          `Failed to parse candidate JSON: ${err instanceof Error ? err.message : String(err)}`,
-        );
+      // 1-2. Report JSON and schema errors found while ranking the batch.
+      if (!("candidate" in item)) {
+        finalizeReject(pendingPath, fileName, item.reasonCode, item.detail);
         continue;
       }
 
-      // 2. Strict Zod schema validation (delphi-scout-candidate/1)
-      const parsed = ScoutInboxCandidateSchema.safeParse(parsedRaw);
-      if (!parsed.success) {
-        const issues = parsed.error.issues
-          .slice(0, 4)
-          .map((i) => `${i.path.join(".") || "root"}: ${i.message}`)
-          .join("; ");
-        finalizeReject(
-          pendingPath,
-          fileName,
-          "SCHEMA_VALIDATION_FAILED",
-          `Candidate failed schema ${INBOX_SCHEMA_VERSION}: ${issues}`,
-        );
-        continue;
-      }
-
-      const candidate = parsed.data;
+      const { candidate } = item;
       const marketAddr = candidate.marketAddress.toLowerCase();
       const baseMeta: Partial<InboxReceipt> = {
         scout: candidate.scout,

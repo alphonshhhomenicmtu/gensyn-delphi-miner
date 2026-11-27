@@ -242,6 +242,7 @@ export class EvidenceMiningDaemon {
     for (const sub of remote) {
       this.ledger.syncRemoteSubmission(sub, inferDirectionFromNote(sub.note));
     }
+    this.ledger.reconcileTerminalDeadLetters();
     return remote.length;
   }
 
@@ -250,6 +251,8 @@ export class EvidenceMiningDaemon {
    * (or POST /v1/submissions/:id/retry for retryable remote failures).
    */
   async drainDeadLetterQueue(maxItems = 3): Promise<{ replayed: number; failed: number }> {
+    // Also cover terminal rows already in the ledger when remote sync is unavailable.
+    this.ledger.reconcileTerminalDeadLetters();
     const due = this.ledger.listDueDeadLetters(new Date().toISOString(), maxItems);
     let replayed = 0;
     let failed = 0;

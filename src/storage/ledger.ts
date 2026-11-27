@@ -448,6 +448,28 @@ export class SubmissionLedger {
     return row ? this.mapDeadLetterRow(row) : null;
   }
 
+  /**
+   * Close retries already resolved by Delphi, even if their backoff has not elapsed.
+   * A rejected submission is terminal, not a successful judgment.
+   */
+  reconcileTerminalDeadLetters(): void {
+    this.db
+      .prepare(
+        `
+      UPDATE dead_letter_queue
+      SET status = 'succeeded', updated_at = ?
+      WHERE status IN ('pending', 'retrying', 'exhausted', 'dead')
+        AND EXISTS (
+          SELECT 1 FROM submissions
+          WHERE submissions.idempotency_key = dead_letter_queue.idempotency_key
+            AND submissions.dry_run = 0
+            AND submissions.status IN ('judged', 'rejected')
+        )
+    `,
+      )
+      .run(new Date().toISOString());
+  }
+
   listDueDeadLetters(nowIso = new Date().toISOString(), limit = 5): DeadLetterRecord[] {
     const rows = this.db
       .prepare(

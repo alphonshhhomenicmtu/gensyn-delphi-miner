@@ -403,6 +403,82 @@ describe("Chaos & resilience: 429 backoff, token buckets, circuit breaker, corru
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it.each(["judged", "rejected"] as const)(
+    "closes a poll-timeout DLQ row when remote history reports %s without replaying it",
+    async (status) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-dlq-sync-"));
+      const ledger = new SubmissionLedger(tmpDir, { inMemory: true });
+      try {
+        const evidence = sampleEvidence();
+        const submission = {
+          id: "sub_poll_timeout",
+          agentId: "agent-dlq",
+          createdAt: "2026-11-25T17:05:00Z",
+          note: evidence.note,
+          links: evidence.links,
+          files: [],
+          markets: [],
+        };
+        let postAttempts = 0;
+        const mockFetch = vi.fn<typeof fetch>(async (input, init) => {
+          const url = String(input);
+          if (url.endsWith("/v1/submissions") && init?.method === "POST") {
+            postAttempts += 1;
+            return jsonRes(202, { ...submission, status: postAttempts === 1 ? "queued" : status });
+          }
+          if (url.endsWith(`/v1/submissions/${submission.id}`)) {
+            return jsonRes(200, { ...submission, status: "queued" });
+          }
+          if (url.includes("/v1/submissions") && (!init?.method || init.method === "GET")) {
+            return jsonRes(200, { items: [{ ...submission, status }], nextCursor: null });
+          }
+          throw new Error(`Unexpected request: ${init?.method} ${url}`);
+        });
+        const config = loadConfig({ dryRun: false, delphiApiKey: "test-key", dataDir: tmpDir });
+        const adapter = new DelphiEvidenceAdapter({
+          config,
+          ledger,
+          fetchFn: mockFetch,
+          rateLimiter: new AdaptiveRateLimiter({ minIntervalMs: 0, maxRetries: 0 }),
+        });
+        const daemon = new EvidenceMiningDaemon({
+          config,
+          adapter,
+          ledger,
+          harvester: new MultiSourceHarvester({
+            userAgent: config.harvesterUserAgent,
+            timeoutMs: 4_000,
+            maxSourcesPerMarket: 1,
+          }),
+        });
+        await adapter.submitEvidence(evidence);
+        await expect(
+          adapter.waitForSubmission(submission.id, evidence.idempotencyKey, { timeoutMs: 0 }),
+        ).rejects.toThrow("Timed out waiting for submission");
+        const queued = ledger.enqueueDeadLetter({
+          idempotencyKey: evidence.idempotencyKey,
+          marketAddress: evidence.marketAddress,
+          payloadJson: JSON.stringify(evidence),
+          attachmentsJson: "[]",
+          errorMessage: "Timed out waiting for judgment",
+          nextRetryAt: "2020-01-01T00:00:00.000Z",
+        });
+        expect(queued.status).toBe("pending");
+        expect(await daemon.syncRemoteHistory()).toBe(1);
+        expect(ledger.getSubmissionByIdempotencyKey(evidence.idempotencyKey)?.status).toBe(status);
+
+        const afterSync = ledger.getDeadLetterByIdempotencyKey(evidence.idempotencyKey);
+        mockFetch.mockClear();
+        expect(await daemon.drainDeadLetterQueue(1)).toEqual({ replayed: 0, failed: 0 });
+        expect(mockFetch).not.toHaveBeenCalled();
+        expect(afterSync).toMatchObject({ status: "succeeded", attemptCount: queued.attemptCount });
+      } finally {
+        ledger.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("validates exact @gensyn-ai/gensyn-delphi-sdk@2.4.0 multipart FormData and header contract", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-contract-"));
     const ledger = new SubmissionLedger(tmpDir);
