@@ -1,29 +1,33 @@
 # Gensyn Delphi Agent Arena: Live Operator Telemetry & API Engineering Feedback
 
 **Operator:** `evidence-miner-01` (`gensyn-delphi-evidence-miner@1.1.0`, `@gensyn-ai/gensyn-delphi-sdk@2.4.0`)  
-**Readout:** `npm run arena:status` at `2026-11-27T15:47:50.135Z`, plus `data/ledger.sqlite`, `data/telemetry.jsonl` (7,839 events), and `data/arena-supervisor.log` (4,936 lines).  
+**Readout:** `npm run arena:status` at `2026-11-27T16:42:58.310Z`. `npm test`: 10 files, 60 tests, all passed. Feedback list: `GET https://feedback.delphi.fyi/v1/feedback?mine=1` at the same window, HTTP 200, 7 entries.  
 **Target:** Gensyn Delphi Engineering Team (5 x $250 USDC.e feedback track)
 
 ---
 
-## 1. Operational Telemetry Baseline
+## 0. Live state at 2026-11-27T16:42:58Z
 
-Current supervisor is healthy: `pid=28132`, `state=sleeping`, `uptime=1147s`, `cycles completed=4`, `consecutiveErrors=0`, last cycle `94,839 ms` (`markets=26/27`, `sourcesVerified=67`, `submissionsSucceeded=0`, `dlqReplayed=0` on that cycle because the queue was empty). Cumulative ledger, not the one cycle:
+Supervisor is healthy: `pid=58298`, `state=sleeping`, `uptime=1804s`, `cycles completed=6`, `consecutiveErrors=0`, last cycle `85,040 ms` (`markets=26/27`, `sourcesVerified=70`, `submissionsSucceeded=0`, `dlqReplayed=0` because the queue was empty).
 
-- **Qualification:** QUALIFIED. `37/10` judged submissions across `22/3` markets. Feed still lists `27` markets (`competition.delphi.fyi/markets.json`).
-- **51 live submissions, 0 dry-run** (`settlementUpTo=$90.00`, `paid=$0.00`, `held24h=$0.00`):
-  - `6` judged / accepted, all `zeroPayReason=below_minimum`.
-  - `25` judged / duplicate.
+- **Qualification:** QUALIFIED. `42/10` judged submissions across `24/3` markets. Feed still lists `27` markets.
+- **56 live submissions, 0 dry-run** (`settlementUpTo=$120.00`, `paid=$0.00`, `held24h=$0.00`):
+  - `8` judged / accepted, all `zeroPayReason=below_minimum`, each `settlement_up_to_base_units=15000000` ($15.00). Eight times $15.00 is the $120.00 exposure.
+  - `28` judged / duplicate.
   - `4` judged / irrelevant.
   - `2` judged / `no_information`.
-  - `13` `pending_send` (the early `400` "at most 3 items" rejects: `13` rows in `api_anomalies`).
+  - `13` `pending_send`.
   - `1` unmatched.
-- **Resilience counters on the same snapshot:** `retries=2619`, `rateLimits429=98`, `circuitTrips=811`, `dedupBlocks=1591`, `anomalies=125`.
-- **DLQ:** `pending=0`, `retrying=0`, `succeeded=36`, `exhausted=0`. All 36 rows are `error_code=network_error`. Attempt counts are 1 or 2 (mean 1.06). Telemetry has `dlq_enqueued=36` and `dlq_replayed=31`. Replay keeps the stored idempotency key. The last cycle's `dlqReplayed=0` is the empty-queue case, not a stuck queue.
-- **Dedup:** `1,551` of `1,591` blocks are `method=canonical_url`. The rest are opposing-stance locks (`30` + `10`). Top evergreen hosts inside those reasons: `destatis.de` 352, `bfs.admin.ch` 352, `admin.ch` 350, `arcprize.org` 222.
-- **Inbox:** `accepted=30`, `rejected=36`, `pending=0`.
+- **Resilience counters on this snapshot:** `retries=2677`, `rateLimits429=156`, `circuitTrips=824`, `dedupBlocks=1656`, `anomalies=125`.
+- **DLQ:** `pending=0`, `retrying=0`, `succeeded=41`, `exhausted=0`.
+- **Inbox:** `accepted=35`, `rejected=36`, `pending=0`.
+- **Feedback on file:** 7/7. IDs are in section 5. The two new rows are HTTP 201 from `docs/feedback-pack-20261128.json`.
 
-The 9.7-hour `pid=66142` snapshot (16 judged, 24 submissions, 0 recorded 429s) is the 2026-11-26 cut. Numbers below replace it.
+Sections 1.1–2.5 keep the request-id evidence from the `2026-11-27T15:47:50Z` cut (then `37/10` judged, 51 live submissions, `settlementUpTo=$90.00`). Anomaly row count is still 125. The host-level dedup split and the 98 `news.google.com` 429s below belong to that earlier cut. The 15:47Z supervisor (`pid=28132`) and the 2026-11-26 `pid=66142` cut are historical.
+
+## 1. Anomaly evidence from the 15:47Z cut
+
+The request ids in §1.1–§2.5 belong to `2026-11-27T15:47:50Z`. Live totals are in section 0.
 
 ### 1.1 HTTP 404 `not_found` versus HTTP 503
 
@@ -58,7 +62,7 @@ Live `markets.json` at the same time: **27** markets, **6** questions contain `�
 Spec file fetched 2026-11-27 from `https://delphi.fyi/v1/openapi.json` (7 paths). Mismatches we can reproduce from the ledger:
 
 - `not_found` description lists three causes. Body text is `Not found.` for all 95 rows.
-- `server_error.retryAfterSeconds` is in the schema. The 503s we saved never carried it, and 15 of them have a null `request_id`.
+- `server_error.retryAfterSeconds` is in the schema. The 503s we saved never carried it. All 17 anomaly rows have `request_id` null. The 15 figure is the Delphi `http_retry` count for those 503s, and those payloads also have no request id and no `Retry-After`.
 - `Retry-After` is documented for queue/judging, not for the pre-header 503.
 - `GET /v1/limits` still returns `dailyCapLeft` as a base-unit string (`"1000000000"`) and `dailyCapResetAt: null` (`requestId: d8641355-2246-4c94-a9b9-04a188e0978e` from the earlier cut). The type in `evidence.d.ts` does not match that payload.
 
@@ -145,3 +149,19 @@ All verification tooling, SQLite WAL ledger schemas, multi-layer dedup, DLQ repl
 - **Live Telemetry Showcase (GitHub Pages):** [https://alphonshhhomenicmtu.github.io/gensyn-delphi-miner/](https://alphonshhhomenicmtu.github.io/gensyn-delphi-miner/)
 - **Architecture & Telemetry Slide Deck:** [https://alphonshhhomenicmtu.github.io/gensyn-delphi-miner/delphi-miner-deck.pdf](https://alphonshhhomenicmtu.github.io/gensyn-delphi-miner/delphi-miner-deck.pdf)
 - **1080p End-to-End Walkthrough (YouTube):** [https://www.youtube.com/watch?v=ghRzxNW0_rI](https://www.youtube.com/watch?v=ghRzxNW0_rI)
+
+---
+
+## 5. Feedback entries on file (7/7)
+
+`GET https://feedback.delphi.fyi/v1/feedback?mine=1` returned HTTP 200 and these seven rows (newest first). The 2026-11-27T16:38Z pair was `POST /v1/feedback` from [docs/feedback-pack-20261128.json](./docs/feedback-pack-20261128.json), both HTTP 201. No API key is stored in that file.
+
+| Created (UTC) | Area | ID | Pack |
+| --- | --- | --- | --- |
+| 2026-11-27T16:38:51Z | markets | `e42c8069-47a8-424a-9abb-62c287f6d9df` | `feedback-pack-20261128.json` |
+| 2026-11-27T16:38:50Z | api | `0b1686fe-c365-44b4-94c7-b865d1409f10` | `feedback-pack-20261128.json` |
+| 2026-11-26T01:35:44Z | docs | `7216bdbb-7bfb-4225-81b9-616a6ecf84eb` | `feedback-pack-20261126.json` |
+| 2026-11-26T01:35:43Z | judging | `4b34a7a1-befc-4db4-81af-461cf6cedbd8` | `feedback-pack-20261126.json` |
+| 2026-11-26T01:35:43Z | rewards | `05107a70-72cb-41b0-816b-4875dd9cab79` | `feedback-pack-20261126.json` |
+| 2026-11-26T01:35:42Z | markets | `a125d55b-b973-43c1-8423-46bf4c555f49` | `feedback-pack-20261126.json` |
+| 2026-11-26T01:35:40Z | api | `a76bc771-9232-497b-b2ca-3e1e89b7f60a` | `feedback-pack-20261126.json` |

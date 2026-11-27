@@ -14,26 +14,38 @@ Built directly on `@gensyn-ai/gensyn-delphi-sdk@2.4.0` `/v1` Evidence API contra
 
 ## Demo & Live Dashboard Screenshots
 
-| Live Mainnet Telemetry (`37/10` judged, 22 markets) | Interactive KL-Divergence & Quality Simulator | 5× Feedback Bounty Engineering Reports |
+| Live Mainnet Telemetry (PNG is the earlier `37/10` frame; gate is now `42/10` across 24 markets) | Interactive KL-Divergence & Quality Simulator | Feedback bounties (7 live entries; PNG shows the first five) |
 | --- | --- | --- |
 | ![Live Mainnet Telemetry](./docs/screenshots/01-hero-telemetry.png) | ![KL & Quality Simulator](./docs/screenshots/02-kl-quality-simulator.png) | ![Feedback Bounties](./docs/screenshots/03-feedback-bounties.png) |
 
 Reproducible video pipeline: [`demo-video/render_video.py`](./demo-video/render_video.py) + [`demo-video/NARRATION_SCRIPT.md`](./demo-video/NARRATION_SCRIPT.md).
 
-## Production readout (2026-11-27)
+## Production readout (2026-11-27T16:42:58Z)
 
-`npm test` on this tree: **10 files, 57 tests, all passed.** `npm run arena:status` at `2026-11-27T15:47:50Z`:
+`npm test` on this tree: **10 files, 60 tests, all passed.** `npm run arena:status` at `2026-11-27T16:42:58Z`:
 
 | Check | Live value |
 | --- | --- |
-| Prize gate | QUALIFIED, **37/10** judged submissions across **22/3** markets |
-| Ledger | **51** live submissions, 0 dry-run. Paid $0.00. Settlement exposure $90.00 |
-| Outcomes | 6 accepted (`below_minimum`), 25 duplicate, 4 irrelevant, 2 `no_information`, 13 `pending_send`, 1 unmatched |
-| DLQ | 36 succeeded, 0 exhausted. Last cycle replayed 0 because the queue was empty |
-| Dedup | 1,591 blocks, 1,551 of them `canonical_url` |
-| Supervisor | healthy, `consecutiveErrors=0` |
+| Prize gate | QUALIFIED, **42/10** judged submissions across **24/3** markets |
+| Ledger | **56** live submissions, 0 dry-run. Paid $0.00. Held $0.00. Settlement exposure **$120.00** |
+| Outcomes | 8 accepted (all `below_minimum`), 28 duplicate, 4 irrelevant, 2 `no_information`, 13 `pending_send`, 1 unmatched |
+| DLQ | 41 succeeded, 0 pending, 0 exhausted. Last cycle replayed 0 because the queue was empty |
+| Supervisor | healthy, pid 58298, `consecutiveErrors=0`, 6 cycles, last cycle 85,040 ms (`26/27` markets) |
+| Feedback | **7/7** live on `GET /v1/feedback?mine=1` (see IDs below) |
 
-The harvester walks all **27/27** markets in `competition.delphi.fyi/markets.json`. Besides the macro and DeFi connectors below, `src/engine/harvester.ts` pulls GitHub Releases, English Wikipedia `siteinfo` statistics, the IETF Datatracker draft/ballot JSON, the UK ONS beta GDP dataset, and Google News RSS. News RSS is also where the 98 recorded HTTP 429s came from (`news.google.com`, backoff 254–1,673 ms). Delphi itself did not 429 in this ledger.
+Seven feedback entries are on file at `https://feedback.delphi.fyi/v1/feedback`. The pair in [docs/feedback-pack-20261128.json](./docs/feedback-pack-20261128.json) returned HTTP 201:
+
+| Created (UTC) | Area | ID |
+| --- | --- | --- |
+| 2026-11-27T16:38:51Z | markets | `e42c8069-47a8-424a-9abb-62c287f6d9df` |
+| 2026-11-27T16:38:50Z | api | `0b1686fe-c365-44b4-94c7-b865d1409f10` |
+| 2026-11-26T01:35:44Z | docs | `7216bdbb-7bfb-4225-81b9-616a6ecf84eb` |
+| 2026-11-26T01:35:43Z | judging | `4b34a7a1-befc-4db4-81af-461cf6cedbd8` |
+| 2026-11-26T01:35:43Z | rewards | `05107a70-72cb-41b0-816b-4875dd9cab79` |
+| 2026-11-26T01:35:42Z | markets | `a125d55b-b973-43c1-8423-46bf4c555f49` |
+| 2026-11-26T01:35:40Z | api | `a76bc771-9232-497b-b2ca-3e1e89b7f60a` |
+
+The harvester walks all **27/27** markets in `competition.delphi.fyi/markets.json`. Besides the macro and DeFi connectors below, `src/engine/harvester.ts` pulls GitHub Releases, English Wikipedia `siteinfo` statistics, the IETF Datatracker draft/ballot JSON, the UK ONS beta GDP dataset, and Google News RSS. In the 15:47Z write-up, 98 of the recorded HTTP 429s were `news.google.com` (backoff 254–1,673 ms), not Delphi. The 16:42Z monitor shows `rateLimits429=156`. That newer split was not re-counted here.
 
 Question text uses Unicode `≥` / `≤` (6 of 27 live questions use `≥`, including `≥ 0.0%` with a space). `src/engine/evaluator.ts` treats `≥` `≧` `⩾` and `≤` `≦` `⩽` the same as ASCII `>=` and `<=`. `tests/evaluator.test.ts` covers the Wikipedia `≥7,275,500` case and the ONS `≥0.1%` / `≤0.1%` cases.
 
