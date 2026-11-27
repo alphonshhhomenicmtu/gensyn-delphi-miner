@@ -5,6 +5,7 @@ import {
   detectThresholdComparison,
   evaluateAndComposeEvidence,
   evaluateDeterministicBeliefShift,
+  sampleContainsCue,
 } from "../src/engine/evaluator.js";
 import type { CompetitionMarket, VerifiedSource } from "../src/types.js";
 
@@ -370,6 +371,52 @@ describe("Calibrated LMSR belief-shift evaluator & structured evidence composer"
       },
     });
     expect(counterCueEval.direction).toBe("NO");
+  });
+
+  it("matches YES/NO cues on word boundaries so consecutive does not count as cut", () => {
+    expect(sampleContainsCue("three consecutive games", "cut")).toBe(false);
+    expect(sampleContainsCue("compass heading", "pass")).toBe(false);
+    expect(sampleContainsCue("compass heading", "passed")).toBe(false);
+    expect(sampleContainsCue("a rate cut arrived", "cut")).toBe(true);
+    expect(sampleContainsCue("officials cut the rate", "cut")).toBe(true);
+    expect(sampleContainsCue("the rate held steady overnight", "held steady")).toBe(true);
+    expect(sampleContainsCue("they held a steady lead", "held steady")).toBe(false);
+
+    const stanceMarket: CompetitionMarket = {
+      ...sampleMarket,
+      question: "Will the board change its policy stance before the year ends?",
+      yesProbability: 0.5,
+      noProbability: 0.5,
+      forecasterYesProbability: 0.5,
+    };
+    const cueOnly = (text: string): VerifiedSource => ({
+      ...sampleSource,
+      title: "Desk note",
+      normalizedText: text,
+      verifiedQuotes: [text],
+      structuredMetrics: [],
+    });
+    const shift = (text: string) =>
+      evaluateDeterministicBeliefShift({
+        market: stanceMarket,
+        sources: [cueOnly(text)],
+        minKlNats: 0.015,
+        minProbShift: 0.05,
+        minYesOdds: 0.15,
+        maxYesOdds: 0.85,
+      });
+
+    const consecutive = shift("Players contested three consecutive games on the rest day.");
+    expect(consecutive.direction).not.toBe("YES");
+    expect(consecutive.deltaLogOdds).toBe(0);
+
+    const rateCut = shift("The board delivered a rate cut at the meeting.");
+    expect(rateCut.direction).toBe("YES");
+    expect(rateCut.deltaP).toBeGreaterThan(0);
+
+    const bareCut = shift("Ministers cut the levy after the vote.");
+    expect(bareCut.direction).toBe("YES");
+    expect(bareCut.deltaP).toBeGreaterThan(0);
   });
 });
 

@@ -35,6 +35,18 @@ const NO_CUES = [
   "pause", "paused", "blocked", "withdrawn", "dismissed", "lower", "unlikely",
 ];
 
+function escapeCueLiteral(cue: string): string {
+  return cue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Whole-word cue match. Substring checks treat "consecutive" as YES ("cut")
+ * and "compass" as "pass". Boundaries keep "rate cut" and a bare "cut".
+ */
+export function sampleContainsCue(sample: string, cue: string): boolean {
+  return new RegExp(`\\b${escapeCueLiteral(cue)}\\b`, "i").test(sample);
+}
+
 export const BREAKING_CATALYST_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const BREAKING_CATALYST_FUTURE_SKEW_MS = 5 * 60 * 1000;
 export const BREAKING_CATALYST_MIN_DELTA_P = 0.08;
@@ -265,10 +277,10 @@ export function evaluateDeterministicBeliefShift(opts: {
         .join(" ")
         .toLowerCase();
       for (const cue of YES_CUES) {
-        if (sample.includes(cue)) yesScore += src.authorityScore;
+        if (sampleContainsCue(sample, cue)) yesScore += src.authorityScore;
       }
       for (const cue of NO_CUES) {
-        if (sample.includes(cue)) noScore += src.authorityScore;
+        if (sampleContainsCue(sample, cue)) noScore += src.authorityScore;
       }
     }
     const totalCues = yesScore + noScore;
