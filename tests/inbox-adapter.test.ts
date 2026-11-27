@@ -2,8 +2,9 @@ import { describe, it, expect, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { loadConfig } from "../src/config.js";
-import { SubmissionLedger } from "../src/storage/ledger.js";
+import { STANCE_LOCK_IN_FLIGHT_MS, SubmissionLedger } from "../src/storage/ledger.js";
 import { TelemetryLogger, summarizeTelemetry } from "../src/observability/telemetry.js";
 import { AdaptiveRateLimiter, ResilientHttpClient } from "../src/client/rate-limiter.js";
 import { DelphiEvidenceAdapter } from "../src/client/delphi-adapter.js";
@@ -2547,6 +2548,186 @@ describe("Grok-8x File-Based Scout Inbox Adapter", () => {
     const secondReport = await inbox.processPending({ markets });
     expect(secondReport.rejected).toBe(1);
     expect(secondReport.items[0]?.reasonCode).toBe("OPPOSING_STANCE_BLOCKED");
+
+    ledger.close();
+  });
+
+  it("does not emit OPPOSING_STANCE_BLOCKED when the only YES row is an orphaned pending_send older than 10 minutes", async () => {
+    const { dataDir, inboxDir } = createTempWorkspace();
+    const config = loadConfig({
+      dryRun: false,
+      delphiApiKey: "test-api-key",
+      dataDir,
+      inboxDir,
+      blockOpposingStance: true,
+    });
+    const ledger = new SubmissionLedger(dataDir);
+    const ADDR = "0x191257a0000000000000000000000000000000aa";
+    const sourceUrl = "https://www.sec.gov/news/war-materiel-vote-rejected";
+
+    ledger.reserveSubmissionIntent({
+      idempotencyKey: "orphan-wma-yes",
+      marketAddress: ADDR,
+      direction: "YES",
+      note: "Declared market data source boilerplate that never posted",
+      links: ["https://www.admin.ch/gov/en/start/documentation/votes.html"],
+      files: [],
+      priorYes: 0.55,
+      posteriorYes: 0.7,
+      klNats: 0.04,
+      dryRun: false,
+    });
+
+    const staleAt = new Date(Date.now() - STANCE_LOCK_IN_FLIGHT_MS - 60_000).toISOString();
+    const backdate = new DatabaseSync(path.join(dataDir, "ledger.sqlite"));
+    backdate
+      .prepare("UPDATE submissions SET created_at = ?, updated_at = ? WHERE idempotency_key = ?")
+      .run(staleAt, staleAt, "orphan-wma-yes");
+    backdate.close();
+
+    expect(ledger.getActiveStanceForMarket(ADDR, false)).toBeNull();
+
+    const nowIso = new Date().toISOString();
+    const page =
+      "<!doctype html><html><body><article><p>Official bulletin: the War Materiel amendment was rejected, denied, postponed, and cancelled in today's recorded vote. The no camp held the majority of valid ballots cast.</p></article></body></html>";
+    let submitted = 0;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.includes("/entry-state")) {
+        return new Response(
+          JSON.stringify({ canSubmit: true, remainingOnMarket: 3, restricted: false }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("war-materiel-vote-rejected")) {
+        return new Response(page, { status: 200, headers: { "content-type": "text/html" } });
+      }
+      if (url.includes("/v1/submissions/sub_wma_no_queued")) {
+        return new Response(
+          JSON.stringify({
+            id: "sub_wma_no_queued",
+            createdAt: nowIso,
+            agentId: "evidence-miner-01",
+            note: "War Materiel vote rejected",
+            links: [sourceUrl],
+            files: [],
+            status: "judged",
+            markets: [
+              {
+                marketAddress: ADDR,
+                status: "judged",
+                verdict: "accepted",
+                reason: "Accepted.",
+                bounty: { amount: "1000000", state: "held" },
+                settlementUpTo: "2000000",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v1/submissions") && method === "POST") {
+        submitted += 1;
+        return new Response(
+          JSON.stringify({
+            id: "sub_wma_no_queued",
+            createdAt: nowIso,
+            agentId: "evidence-miner-01",
+            note: "War Materiel vote rejected",
+            links: [sourceUrl],
+            files: [],
+            status: "queued",
+            markets: [
+              {
+                marketAddress: ADDR,
+                status: "queued",
+                verdict: null,
+                reason: null,
+                bounty: null,
+                settlementUpTo: null,
+              },
+            ],
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const adapter = new DelphiEvidenceAdapter({ config, ledger, fetchFn: mockFetch });
+    const inbox = new ScoutInboxAdapter({
+      config,
+      adapter,
+      ledger,
+      fetchFn: mockFetch,
+      log: () => {},
+    });
+
+    const markets: CompetitionMarket[] = [
+      {
+        address: ADDR,
+        question: "Will Swiss voters approve the War Materiel amendment on Nov 29, 2026?",
+        status: "open",
+        yesProbability: 0.55,
+        noProbability: 0.45,
+        forecasterYesProbability: 0.55,
+        evidenceCutoffAt: FUTURE_CUTOFF,
+        closeAt: "2099-12-15T00:00:00Z",
+        createdAt: "2026-11-24T01:00:00Z",
+        category: "macro",
+        description: null,
+        resolutionCriteria: null,
+        dataSources: [],
+        judgementPotRemainingUsdc: 30,
+        submissionCount: 0,
+        raw: {
+          address: ADDR,
+          question: "Will Swiss voters approve the War Materiel amendment on Nov 29, 2026?",
+          status: "open",
+          odds: { yes: 0.55, no: 0.45 },
+          forecasterProbability: 0.55,
+          evidenceCutoffAt: FUTURE_CUTOFF,
+        },
+      },
+    ];
+
+    dropPendingJson(inboxDir, "01-wma-no-after-orphan-yes.json", {
+      schema: INBOX_SCHEMA_VERSION,
+      scout: 8,
+      vertical: "macro",
+      capturedAt: nowIso,
+      marketAddress: ADDR,
+      marketQuestion: "Will Swiss voters approve the War Materiel amendment on Nov 29, 2026?",
+      baselineYes: 0.55,
+      proposedDirection: "NO",
+      whyHighKl: "Official bulletin records the amendment rejected and denied.",
+      source: {
+        url: sourceUrl,
+        title: "War Materiel amendment vote bulletin",
+        sourceCategory: "official_filing",
+        publishedAt: nowIso,
+        snippet:
+          "the War Materiel amendment was rejected, denied, postponed, and cancelled in today's recorded vote.",
+        requestMethod: "GET",
+      },
+      estimate: {
+        priorYes: 0.55,
+        posteriorYes: 0.4,
+        deltaP: -0.15,
+        klNats: 0.046,
+        requiredKl: 0.015,
+        inSweetSpot: true,
+        qualityFloorCleared: true,
+        duplicate: false,
+      },
+    } satisfies ScoutInboxCandidate);
+
+    const report = await inbox.processPending({ markets });
+    expect(report.items[0]?.reasonCode).not.toBe("OPPOSING_STANCE_BLOCKED");
+    expect(report.items[0]?.reasonCode).toBe("ACCEPTED_SUBMITTED");
+    expect(submitted).toBe(1);
 
     ledger.close();
   });

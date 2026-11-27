@@ -1377,17 +1377,95 @@ export class ArxivAcademicAdapter implements PublicSourceAdapter {
   }
 }
 
-/** 9. GitHub Public Releases API (for software/AI/protocol launch milestones). */
+/** 9. GitHub Public Releases API (direct owner/repo extraction + fallback search). */
 export class GithubReleasesAdapter implements PublicSourceAdapter {
   readonly name = "github-releases";
   supports(ctx: HarvestContext): boolean {
-    const q = ctx.market.question.toLowerCase();
-    return /\b(github|sdk|release|open[- ]source|repo|repository|commit|version|library|framework)\b/.test(
-      q,
-    );
+    const combined = `${ctx.market.question} ${ctx.market.dataSources.join(" ")}`.toLowerCase();
+    return /\b(github|sdk|release|open[- ]source|repo|repository|commit|version|library|framework|bun-v|v\d+\.\d+)\b/.test(
+      combined,
+    ) || /[a-z0-9_.-]+\/[a-z0-9_.-]+/.test(ctx.market.question);
   }
 
   async discover(ctx: HarvestContext): Promise<RawHarvestedSource[]> {
+    const out: RawHarvestedSource[] = [];
+    const combined = `${ctx.market.question} ${ctx.market.dataSources.join(" ")}`;
+    const explicitRepos = new Set<string>();
+    for (const m of combined.matchAll(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/gi)) {
+      const slug = (m[1] ?? "").replace(/\.git$/i, "");
+      if (slug && !slug.toLowerCase().startsWith("topics/")) explicitRepos.add(slug);
+    }
+    for (const m of ctx.market.question.matchAll(/\b([a-z0-9][a-z0-9-]{1,30}\/[a-z0-9][a-z0-9_.-]{1,40})\b/g)) {
+      const slug = m[1] ?? "";
+      if (slug && !/^(http|https|nov|dec|jan|feb|mar|apr|may|jun|jul|aug|sep|oct)\//i.test(slug)) {
+        explicitRepos.add(slug);
+      }
+    }
+
+    for (const fullName of Array.from(explicitRepos).slice(0, 2)) {
+      const relListUrl = `https://api.github.com/repos/${fullName}/releases?per_page=6`;
+      const relRes = await ctx.fetchCached(relListUrl, { timeoutMs: Math.min(ctx.timeoutMs, 6000) });
+      if (!relRes) continue;
+      try {
+        const rels = JSON.parse(decodeText(relRes.bytes)) as Array<{
+          html_url?: string;
+          tag_name?: string;
+          published_at?: string;
+          body?: string;
+        }>;
+        if (!Array.isArray(rels) || rels.length === 0) continue;
+        const latest = rels[0]!;
+        const dates = rels
+          .map((r) => (r.published_at ? Date.parse(r.published_at) : NaN))
+          .filter((t) => Number.isFinite(t));
+        let avgCadenceDays: number | null = null;
+        if (dates.length >= 2) {
+          const diffs: number[] = [];
+          for (let i = 0; i < dates.length - 1; i += 1) {
+            diffs.push(Math.abs(dates[i]! - dates[i + 1]!) / 86_400_000);
+          }
+          avgCadenceDays = diffs.reduce((a, b) => a + b, 0) / diffs.length;
+        }
+        const recentTags = rels
+          .slice(0, 5)
+          .map((r) => `${r.tag_name ?? "?"} (${(r.published_at ?? "").slice(0, 10)})`)
+          .join(", ");
+        const metrics: ExtractedMetric[] = [
+          {
+            label: `${fullName} latest release`,
+            value: latest.tag_name ?? "unknown",
+            observedAtUtc: latest.published_at ?? undefined,
+          },
+        ];
+        if (avgCadenceDays !== null) {
+          metrics.push({
+            label: `${fullName} recent mean release cadence`,
+            value: `${avgCadenceDays.toFixed(1)} days`,
+            numericValue: Number(avgCadenceDays.toFixed(1)),
+            unit: "days",
+          });
+        }
+        const summaryText =
+          `GitHub official releases API for ${fullName}: latest tag ${latest.tag_name ?? "unknown"} ` +
+          `published ${(latest.published_at ?? "").slice(0, 10)}. Recent tags: ${recentTags}.` +
+          (avgCadenceDays !== null
+            ? ` Mean cadence across last ${dates.length} releases: ${avgCadenceDays.toFixed(1)} days.`
+            : "");
+        out.push({
+          url: latest.html_url || relListUrl,
+          title: `GitHub Releases ${fullName}: latest ${latest.tag_name ?? ""}`.trim(),
+          sourceCategory: "code_release",
+          publishedAt: latest.published_at ?? new Date().toISOString(),
+          rawText: `${summaryText}\n${(latest.body ?? "").slice(0, 1200)}`,
+          structuredMetrics: metrics,
+          authorityScore: 0.96,
+        });
+      } catch {
+        // continue
+      }
+    }
+    if (out.length > 0) return out;
+
     const terms = ctx.keywords.slice(0, 3).join(" ");
     if (!terms) return [];
     const searchUrl = `https://api.github.com/search/repositories?q=${encodeURIComponent(terms)}&sort=stars&order=desc&per_page=2`;
@@ -1402,7 +1480,6 @@ export class GithubReleasesAdapter implements PublicSourceAdapter {
           pushed_at?: string;
         }>;
       };
-      const out: RawHarvestedSource[] = [];
       for (const repo of (data.items ?? []).slice(0, 2)) {
         const relUrl = `https://api.github.com/repos/${repo.full_name}/releases/latest`;
         const relRes = await ctx.fetchCached(relUrl, { timeoutMs: 4000 });
@@ -1442,6 +1519,241 @@ export class GithubReleasesAdapter implements PublicSourceAdapter {
     } catch {
       return [];
     }
+  }
+}
+
+/** 11. Specialized Structured Public APIs (Wikipedia siteinfo, IETF Datatracker, UK ONS Beta API). */
+export class StructuredPublicApiAdapter implements PublicSourceAdapter {
+  readonly name = "structured-public-api";
+  supports(ctx: HarvestContext): boolean {
+    const text = `${ctx.market.question} ${ctx.market.dataSources.join(" ")}`.toLowerCase();
+    return (
+      text.includes("wikipedia") ||
+      text.includes("siteinfo") ||
+      /draft-ietf-[a-z0-9-]+/i.test(text) ||
+      text.includes("datatracker.ietf.org") ||
+      (text.includes("ons") && text.includes("gdp"))
+    );
+  }
+
+  async discover(ctx: HarvestContext): Promise<RawHarvestedSource[]> {
+    const out: RawHarvestedSource[] = [];
+    const combined = `${ctx.market.question} ${ctx.market.dataSources.join(" ")}`;
+    const lower = combined.toLowerCase();
+
+    // A. English Wikipedia siteinfo statistics API
+    if (lower.includes("wikipedia") || lower.includes("siteinfo")) {
+      const apiUrl =
+        "https://en.wikipedia.org/w/api.php?action=query&meta=siteinfo&siprop=statistics&format=json";
+      const res = await ctx.fetchCached(apiUrl, { timeoutMs: Math.min(ctx.timeoutMs, 6000) });
+      if (res) {
+        try {
+          const j = JSON.parse(decodeText(res.bytes)) as {
+            query?: {
+              statistics?: {
+                articles?: number;
+                pages?: number;
+                edits?: number;
+                activeusers?: number;
+              };
+            };
+          };
+          const stats = j.query?.statistics;
+          if (stats && typeof stats.articles === "number") {
+            const targetMatch = ctx.market.question.match(/(\d[\d,]{5,})/);
+            const targetArticles = targetMatch
+              ? Number(targetMatch[1]!.replace(/,/g, ""))
+              : null;
+            const nowIso = new Date().toISOString();
+            const gap = targetArticles !== null ? targetArticles - stats.articles : null;
+            const daysLeft = ctx.market.closeAt
+              ? Math.max(0.5, (Date.parse(ctx.market.closeAt) - Date.now()) / 86_400_000)
+              : null;
+            const neededPerDay =
+              gap !== null && daysLeft !== null ? gap / daysLeft : null;
+            const metrics: ExtractedMetric[] = [
+              {
+                label: "English Wikipedia articles",
+                value: String(stats.articles),
+                numericValue: stats.articles,
+                unit: "articles",
+                observedAtUtc: nowIso,
+              },
+            ];
+            if (gap !== null) {
+              metrics.push({
+                label: "Articles remaining to target",
+                value: String(gap),
+                numericValue: gap,
+                unit: "articles",
+                observedAtUtc: nowIso,
+              });
+            }
+            if (neededPerDay !== null) {
+              metrics.push({
+                label: "Required daily net new articles",
+                value: `${neededPerDay.toFixed(1)}/day`,
+                numericValue: Number(neededPerDay.toFixed(1)),
+                unit: "articles/day",
+                observedAtUtc: nowIso,
+              });
+            }
+            out.push({
+              url: apiUrl,
+              title: `English Wikipedia Siteinfo Live Statistics (${stats.articles.toLocaleString("en-US")} articles)`,
+              sourceCategory: "official_filing",
+              publishedAt: nowIso,
+              rawText:
+                `Live English Wikipedia MediaWiki siteinfo API snapshot at ${nowIso}: ` +
+                `articles=${stats.articles}, pages=${stats.pages ?? "n/a"}, edits=${stats.edits ?? "n/a"}, ` +
+                `activeusers=${stats.activeusers ?? "n/a"}.` +
+                (gap !== null && neededPerDay !== null
+                  ? ` Target threshold=${targetArticles}, remaining gap=${gap} articles (${neededPerDay.toFixed(1)}/day over ${daysLeft!.toFixed(1)} days).`
+                  : ""),
+              structuredMetrics: metrics,
+              authorityScore: 0.99,
+            });
+          }
+        } catch {
+          // ignore parse error
+        }
+      }
+    }
+
+    // B. IETF Datatracker JSON API & ballot page for draft-ietf-*
+    const draftMatch = combined.match(/\b(draft-ietf-[a-z0-9-]+)\b/i);
+    if (draftMatch?.[1]) {
+      const draftName = draftMatch[1].toLowerCase();
+      const docApiUrl = `https://datatracker.ietf.org/api/v1/doc/document/${draftName}/?format=json`;
+      const ballotUrl = `https://datatracker.ietf.org/doc/${draftName}/ballot/`;
+      const docRes = await ctx.fetchCached(docApiUrl, { timeoutMs: Math.min(ctx.timeoutMs, 6000) });
+      if (docRes) {
+        try {
+          const doc = JSON.parse(decodeText(docRes.bytes)) as {
+            name?: string;
+            rev?: string;
+            time?: string;
+            title?: string;
+            intended_std_level?: string;
+          };
+          const nowIso = doc.time ?? new Date().toISOString();
+          out.push({
+            url: docApiUrl,
+            title: `IETF Datatracker API: ${doc.name ?? draftName}-${doc.rev ?? ""}`,
+            sourceCategory: "official_filing",
+            publishedAt: nowIso,
+            rawText:
+              `IETF Datatracker live document record for ${draftName} (rev ${doc.rev ?? "unknown"}, updated ${nowIso}): ` +
+              `title="${doc.title ?? ""}", intended_std_level=${doc.intended_std_level ?? "n/a"}.`,
+            structuredMetrics: [
+              {
+                label: "IETF draft revision",
+                value: `${draftName}-${doc.rev ?? "unknown"}`,
+                observedAtUtc: nowIso,
+              },
+            ],
+            authorityScore: 0.98,
+          });
+        } catch {
+          // ignore
+        }
+      }
+      out.push({
+        url: ballotUrl,
+        title: `IETF Datatracker IESG Ballot Positions for ${draftName}`,
+        sourceCategory: "official_filing",
+        publishedAt: new Date().toISOString(),
+        authorityScore: 0.97,
+      });
+    }
+
+    // C. UK ONS Beta API for monthly GDP
+    if (lower.includes("ons") && lower.includes("gdp")) {
+      const onsApiUrl = "https://api.beta.ons.gov.uk/v1/datasets/gdp-to-four-decimal-places";
+      const onsRes = await ctx.fetchCached(onsApiUrl, { timeoutMs: Math.min(ctx.timeoutMs, 6000) });
+      if (onsRes) {
+        try {
+          const j = JSON.parse(decodeText(onsRes.bytes)) as {
+            title?: string;
+            next_release?: string;
+            links?: { latest_version?: { href?: string } };
+          };
+          const latestHref = j.links?.latest_version?.href ?? onsApiUrl;
+          out.push({
+            url: latestHref,
+            title: `UK ONS Official API: ${j.title ?? "Monthly GDP to four decimal places"}`,
+            sourceCategory: "central_bank_macro",
+            publishedAt: new Date().toISOString(),
+            rawText:
+              `UK Office for National Statistics official GDP dataset API: title="${j.title ?? "Monthly GDP"}", ` +
+              `next_release="${j.next_release ?? "scheduled"}", latest_version="${latestHref}".`,
+            structuredMetrics: [
+              {
+                label: "UK ONS next GDP release",
+                value: j.next_release ?? "scheduled",
+              },
+            ],
+            authorityScore: 0.97,
+          });
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return out;
+  }
+}
+
+/** 12. Google News RSS Deep-Link Adapter (dated articles for politics/macro/local-language markets). */
+export class GoogleNewsDeepLinkAdapter implements PublicSourceAdapter {
+  readonly name = "google-news-rss";
+  supports(ctx: HarvestContext): boolean {
+    const q = ctx.market.question.toLowerCase();
+    return (
+      ctx.domain === "politics" ||
+      ctx.domain === "macro" ||
+      ctx.domain === "general" ||
+      /\b(korean|korea|turkstat|turkey|bundestag|german|spain|vox|swiss|france|japan|ons|cpi|gdp|budget|election)\b/.test(
+        q,
+      )
+    );
+  }
+
+  async discover(ctx: HarvestContext): Promise<RawHarvestedSource[]> {
+    const q = ctx.market.question.toLowerCase();
+    const queries: Array<{ q: string; hl: string; gl: string; ceid: string }> = [];
+
+    if (/korea|korean/.test(q) && /budget/.test(q)) {
+      queries.push({ q: "Korea National Assembly 2027 budget bill", hl: "en-US", gl: "US", ceid: "US:en" });
+      queries.push({ q: "국회 2027 예산안 본회의", hl: "ko", gl: "KR", ceid: "KR:ko" });
+    } else if (/turkey|turkstat/.test(q) && /cpi|inflation/.test(q)) {
+      queries.push({ q: "Turkey inflation November 2026 TurkStat CPI", hl: "en-US", gl: "US", ceid: "US:en" });
+      queries.push({ q: "TÜİK enflasyon Kasım 2026", hl: "tr", gl: "TR", ceid: "TR:tr" });
+    } else if (/bundestag|pflegeneuordnungsgesetz|pnog/.test(q)) {
+      queries.push({ q: "Pflegeneuordnungsgesetz Bundestag", hl: "de", gl: "DE", ceid: "DE:de" });
+      queries.push({ q: "German Bundestag Pflegeneuordnungsgesetz", hl: "en-US", gl: "US", ceid: "US:en" });
+    } else if (/ons/.test(q) && /gdp/.test(q)) {
+      queries.push({ q: "UK ONS monthly GDP October 2026 forecast", hl: "en-GB", gl: "GB", ceid: "GB:en" });
+    } else {
+      const terms = ctx.keywords
+        .filter((k) => /^[A-Za-z0-9.-]+$/.test(k) && k.length >= 3)
+        .slice(0, 5)
+        .join(" ");
+      if (terms) {
+        queries.push({ q: terms, hl: "en-US", gl: "US", ceid: "US:en" });
+      }
+    }
+
+    const out: RawHarvestedSource[] = [];
+    for (const spec of queries.slice(0, 2)) {
+      const feedUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(spec.q)}&hl=${spec.hl}&gl=${spec.gl}&ceid=${spec.ceid}`;
+      const items = await fetchRssMatches(feedUrl, ctx, "primary_news", 3);
+      for (const item of items) {
+        out.push({ ...item, authorityScore: 0.84 });
+      }
+    }
+    return out.slice(0, 4);
   }
 }
 
@@ -1585,6 +1897,8 @@ export class MultiSourceHarvester {
       new SecEdgarAdapter(),
       new ArxivAcademicAdapter(),
       new GithubReleasesAdapter(),
+      new StructuredPublicApiAdapter(),
+      new GoogleNewsDeepLinkAdapter(),
       new GdeltPrimaryNewsAdapter(),
     ];
   }

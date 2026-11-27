@@ -52,7 +52,7 @@ const ConfigSchema = z.object({
   dryRun: booleanFromEnv(true),
   marketsFixturePath: z.string().optional(),
   pollIntervalMs: numberFromEnv(300_000, 5_000, 86_400_000),
-  maxMarketsPerCycle: numberFromEnv(6, 1, 50),
+  maxMarketsPerCycle: numberFromEnv(30, 1, 50),
   maxSubmissionsPerCycle: numberFromEnv(3, 1, 20),
   minExpectedKlNats: numberFromEnv(0.015, 0.001, 5.0),
   minProbabilityShift: numberFromEnv(0.05, 0.01, 0.9),

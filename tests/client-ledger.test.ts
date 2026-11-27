@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { loadConfig } from "../src/config.js";
-import { SubmissionLedger } from "../src/storage/ledger.js";
+import { STANCE_LOCK_IN_FLIGHT_MS, SubmissionLedger } from "../src/storage/ledger.js";
 import { DelphiEvidenceAdapter } from "../src/client/delphi-adapter.js";
 import { AdaptiveRateLimiter } from "../src/client/rate-limiter.js";
 import type { ComposedEvidence } from "../src/types.js";
@@ -553,6 +553,81 @@ describe("DelphiEvidenceAdapter & SubmissionLedger", () => {
       dryRun: false,
     });
     expect(ledger.getActiveStanceForMarket(market2, false)).toBe("NO");
+
+    ledger.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("does not let an orphaned pending_send older than 10 minutes lock stance", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-stale-stance-"));
+    const ledger = new SubmissionLedger(tmpDir);
+    const orphanMarket = "0x191257a0000000000000000000000000000000aa";
+    const remoteMarket = "0xda5d046f000000000000000000000000000000bb";
+
+    ledger.reserveSubmissionIntent({
+      idempotencyKey: "k-orphan-yes",
+      marketAddress: orphanMarket,
+      direction: "YES",
+      note: "Local intent that never received a remote id",
+      links: ["https://www.admin.ch/votes"],
+      files: [],
+      priorYes: 0.55,
+      posteriorYes: 0.7,
+      klNats: 0.04,
+      dryRun: false,
+    });
+
+    expect(ledger.getActiveStanceForMarket(orphanMarket, false)).toBe("YES");
+    const pastWindow = Date.now() + STANCE_LOCK_IN_FLIGHT_MS + 1_000;
+    expect(ledger.getActiveStanceForMarket(orphanMarket, false, pastWindow)).toBeNull();
+
+    ledger.syncRemoteSubmission(
+      {
+        id: "sub_remote_queued_yes",
+        createdAt: "2026-11-01T00:00:00Z",
+        agentId: "agent-1",
+        note: "Queued on the server days ago",
+        links: ["https://datatracker.ietf.org/doc/draft-ietf-mpls-mna-ioam/ballot/"],
+        files: [],
+        status: "queued",
+        markets: [
+          {
+            marketAddress: remoteMarket,
+            status: "queued",
+            verdict: null,
+            reason: null,
+            bounty: null,
+            settlementUpTo: null,
+          },
+        ],
+      },
+      "YES",
+    );
+    expect(ledger.getActiveStanceForMarket(remoteMarket, false, pastWindow)).toBe("YES");
+
+    ledger.syncRemoteSubmission(
+      {
+        id: "sub_remote_rejected_yes",
+        createdAt: "2026-11-27T00:00:00Z",
+        agentId: "agent-1",
+        note: "Rejected remote row",
+        links: ["https://example.gov/rejected"],
+        files: [],
+        status: "rejected",
+        markets: [
+          {
+            marketAddress: orphanMarket,
+            status: "rejected",
+            verdict: "rejected",
+            reason: "Rejected.",
+            bounty: null,
+            settlementUpTo: null,
+          },
+        ],
+      },
+      "YES",
+    );
+    expect(ledger.getActiveStanceForMarket(orphanMarket, false, pastWindow)).toBeNull();
 
     ledger.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

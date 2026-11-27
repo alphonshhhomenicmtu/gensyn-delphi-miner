@@ -299,6 +299,18 @@ export function scoreEvidenceQuality(opts: {
     }
   }
 
+  // Penalize bare root homepages (e.g. https://example.com/) which are frequently already
+  // claimed by earlier submissions, favoring dated deep links and live API endpoints.
+  let isBareHomepage = false;
+  try {
+    const parsedUrl = new URL(opts.canonicalUrl);
+    isBareHomepage =
+      (parsedUrl.pathname === "/" || parsedUrl.pathname === "") &&
+      parsedUrl.search === "";
+  } catch {
+    isBareHomepage = false;
+  }
+
   const baseWeighted =
     0.20 * freshnessScore +
     0.32 * authorityScore +
@@ -308,9 +320,15 @@ export function scoreEvidenceQuality(opts: {
 
   // Apply relevance modulation softly so off-topic noise scores low without penalizing terse primary feeds.
   const relevanceMultiplier = 0.85 + 0.15 * Math.min(1, Math.max(0, opts.relevanceScore));
+  const homepagePenalty = isBareHomepage ? 0.82 : 1.0;
   const totalScore = round4(
-    isDuplicateHash ? baseWeighted * 0.1 : Math.min(1, baseWeighted * relevanceMultiplier),
+    isDuplicateHash
+      ? baseWeighted * 0.1
+      : Math.min(1, baseWeighted * relevanceMultiplier * homepagePenalty),
   );
+  if (isBareHomepage) {
+    reasons.push("bare root homepage URL discounted in favor of dated deep links");
+  }
 
   if (freshnessScore >= 0.85) reasons.push("fresh primary observation");
   else if (freshnessScore < 0.5) reasons.push("aging publication timestamp");

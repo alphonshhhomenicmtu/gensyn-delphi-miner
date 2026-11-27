@@ -371,9 +371,15 @@ export class EvidenceMiningDaemon {
     let submissionsFailed = 0;
 
     // 1. Sync remote account submissions so dedup & eligibility reflect full account history
-    const syncedCount = await this.syncRemoteHistory();
-    if (syncedCount > 0) {
-      this.log(`[sync] Synced ${syncedCount} remote submission(s) into local ledger.`);
+    let syncedCount = 0;
+    try {
+      syncedCount = await this.syncRemoteHistory();
+      if (syncedCount > 0) {
+        this.log(`[sync] Synced ${syncedCount} remote submission(s) into local ledger.`);
+      }
+    } catch (syncErr) {
+      const msg = syncErr instanceof Error ? syncErr.message : String(syncErr);
+      this.log(`[sync] Non-fatal remote history sync warning (continuing cycle): ${msg}`);
     }
 
     // 2. Check Evidence Mining Terms before touching any submit route

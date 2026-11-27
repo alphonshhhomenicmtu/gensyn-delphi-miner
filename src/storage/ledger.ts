@@ -18,6 +18,13 @@ import type { Submission } from "@gensyn-ai/gensyn-delphi-sdk";
 const MIN_JUDGED_FOR_PRIZES = 10;
 const MIN_MARKETS_FOR_PRIZES = 3;
 
+/**
+ * A local send with no remote id locks stance only while it is still in flight.
+ * Older `pending_send` rows are orphans: the POST never landed, and the server
+ * still reports a full slot budget. They must not freeze the market on YES/NO.
+ */
+export const STANCE_LOCK_IN_FLIGHT_MS = 10 * 60 * 1000;
+
 export class SubmissionLedger {
   private readonly db: DatabaseSync;
   private readonly jsonlPath: string;
@@ -798,22 +805,54 @@ export class SubmissionLedger {
   }
 
   /**
+   * Stance lock is stricter than slot accounting.
+   * A remote id locks only when the server row is still live: not rejected,
+   * failed, unmatched, or judged duplicate / irrelevant / not_accepted.
+   * A local row with no remote id locks only while the send is in flight
+   * (created_at strictly younger than {@link STANCE_LOCK_IN_FLIGHT_MS}).
+   * Stale orphaned `pending_send` rows do not lock.
+   */
+  private static readonly STANCE_LOCKING_SUBMISSIONS_SQL = `(
+    (
+      remote_submission_id IS NOT NULL
+      AND TRIM(remote_submission_id) != ''
+      AND LOWER(TRIM(status)) NOT IN ('rejected', 'failed', 'unmatched', 'duplicate')
+      AND LOWER(TRIM(COALESCE(verdict, ''))) NOT IN (
+        'duplicate', 'irrelevant', 'not_accepted', 'rejected', 'failed', 'unmatched'
+      )
+      AND (
+        LOWER(TRIM(status)) != 'judged'
+        OR LOWER(TRIM(COALESCE(verdict, ''))) IN ('accepted', 'dry_run_accepted')
+      )
+    )
+    OR (
+      (remote_submission_id IS NULL OR TRIM(remote_submission_id) = '')
+      AND LOWER(TRIM(status)) IN ('pending_send', 'pending', 'queued', 'judging', 'dry_run')
+      AND LOWER(TRIM(COALESCE(verdict, ''))) NOT IN (
+        'duplicate', 'irrelevant', 'not_accepted', 'rejected', 'failed', 'unmatched'
+      )
+      AND created_at > ?
+    )
+  )`;
+
+  /**
    * Returns our active directional stance on a market so we never self-cancel
    * by submitting opposing evidence on both sides of the same market.
-   * Only slot-consuming / active verdicts (pending_send, dry_run, pending, queued,
-   * judging, accepted, or judged with accepted/dry_run_accepted) count; finalized
-   * duplicate, irrelevant, not_accepted, unmatched, rejected, and failed rows
-   * never lock a market's stance.
+   * `nowMs` is injectable so tests can age a `pending_send` row past the
+   * in-flight window without rewriting SQLite.
    */
   getActiveStanceForMarket(
     marketAddress: string,
     includeDryRun = false,
+    nowMs = Date.now(),
   ): EvidenceDirection | null {
+    const inFlightCutoff = new Date(nowMs - STANCE_LOCK_IN_FLIGHT_MS).toISOString();
     const clauses: string[] = [
       "market_address = ?",
       "UPPER(TRIM(direction)) IN ('YES', 'NO')",
-      SubmissionLedger.SLOT_CONSUMING_SUBMISSIONS_SQL,
+      SubmissionLedger.STANCE_LOCKING_SUBMISSIONS_SQL,
     ];
+    const params: Array<string | number> = [marketAddress.toLowerCase(), inFlightCutoff];
     if (!includeDryRun) {
       clauses.push("dry_run = 0");
     }
@@ -821,7 +860,7 @@ export class SubmissionLedger {
       .prepare(
         `SELECT UPPER(TRIM(direction)) as direction FROM submissions WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       )
-      .get(marketAddress.toLowerCase()) as { direction: EvidenceDirection } | undefined;
+      .get(...params) as { direction: EvidenceDirection } | undefined;
     return row?.direction ?? null;
   }
 

@@ -14,11 +14,32 @@ Built directly on `@gensyn-ai/gensyn-delphi-sdk@2.4.0` `/v1` Evidence API contra
 
 ## Demo & Live Dashboard Screenshots
 
-| Live Mainnet Telemetry (`16/10` Qualified) | Interactive KL-Divergence & Quality Simulator | 5× Feedback Bounty Engineering Reports |
+| Live Mainnet Telemetry (`37/10` judged, 22 markets) | Interactive KL-Divergence & Quality Simulator | 5× Feedback Bounty Engineering Reports |
 | --- | --- | --- |
 | ![Live Mainnet Telemetry](./docs/screenshots/01-hero-telemetry.png) | ![KL & Quality Simulator](./docs/screenshots/02-kl-quality-simulator.png) | ![Feedback Bounties](./docs/screenshots/03-feedback-bounties.png) |
 
 Reproducible video pipeline: [`demo-video/render_video.py`](./demo-video/render_video.py) + [`demo-video/NARRATION_SCRIPT.md`](./demo-video/NARRATION_SCRIPT.md).
+
+## Production readout (2026-11-27)
+
+`npm test` on this tree: **10 files, 57 tests, all passed.** `npm run arena:status` at `2026-11-27T15:47:50Z`:
+
+| Check | Live value |
+| --- | --- |
+| Prize gate | QUALIFIED, **37/10** judged submissions across **22/3** markets |
+| Ledger | **51** live submissions, 0 dry-run. Paid $0.00. Settlement exposure $90.00 |
+| Outcomes | 6 accepted (`below_minimum`), 25 duplicate, 4 irrelevant, 2 `no_information`, 13 `pending_send`, 1 unmatched |
+| DLQ | 36 succeeded, 0 exhausted. Last cycle replayed 0 because the queue was empty |
+| Dedup | 1,591 blocks, 1,551 of them `canonical_url` |
+| Supervisor | healthy, `consecutiveErrors=0` |
+
+The harvester walks all **27/27** markets in `competition.delphi.fyi/markets.json`. Besides the macro and DeFi connectors below, `src/engine/harvester.ts` pulls GitHub Releases, English Wikipedia `siteinfo` statistics, the IETF Datatracker draft/ballot JSON, the UK ONS beta GDP dataset, and Google News RSS. News RSS is also where the 98 recorded HTTP 429s came from (`news.google.com`, backoff 254–1,673 ms). Delphi itself did not 429 in this ledger.
+
+Question text uses Unicode `≥` / `≤` (6 of 27 live questions use `≥`, including `≥ 0.0%` with a space). `src/engine/evaluator.ts` treats `≥` `≧` `⩾` and `≤` `≦` `⩽` the same as ASCII `>=` and `<=`. `tests/evaluator.test.ts` covers the Wikipedia `≥7,275,500` case and the ONS `≥0.1%` / `≤0.1%` cases.
+
+HTTP 404 `not_found` is classified non-retryable in `classifySubmissionError`. The OpenAPI text calls that code "Gate off, unknown id, or the id of another account." The body we stored 95 times is only `Not found.` The supervisor kept `consecutiveErrors=0` through those rows (54 on `GET /v1/submissions`, 40 on `GET /v1/terms`, 1 on `GET /v1/limits`). 503s before headers are retried with local jitter. Full write-up: [DELPHI_FEEDBACK_SUBMISSION.md](./DELPHI_FEEDBACK_SUBMISSION.md).
+
+No API key, seed, or `.env` value is in this file. The payout address above is the public wallet already registered with Delphi.
 
 ---
 
@@ -92,6 +113,7 @@ See [PRE_REG_CHECKLIST.md](./PRE_REG_CHECKLIST.md) for the standalone launch car
 | **Binance / CoinGecko / Hyperliquid** | `api.binance.com/api/v3/ticker/24hr`, `api.coingecko.com/api/v3/simple/price`, `POST api.hyperliquid.xyz/info` (`metaAndAssetCtxs`) | Spot/mark price, 24h USD/% delta, funding rate, open interest, volume, UTC timestamps + judge excerpt attachment for POST |
 | **Polymarket Gamma** | `gamma-api.polymarket.com/public-search`, `gamma-api.polymarket.com/markets?slug=<slug>` | Live cross-market implied YES probability, 24h probability shift (pp), 24h volume, UTC `updatedAt` |
 | **SEC / arXiv / GitHub / GDELT** | `efts.sec.gov`, `export.arxiv.org`, `api.github.com`, `api.gdeltproject.org` | Official filings, academic preprints, repository releases, primary news fallback |
+| **27-market harvester** | GitHub Releases, `en.wikipedia.org` siteinfo, `datatracker.ietf.org`, `api.beta.ons.gov.uk`, `news.google.com` RSS | Release tags, article counts, draft ballots, ONS GDP, dated news links for the markets the macro connectors do not cover |
 
 ### Core Safeguards
 
@@ -156,5 +178,7 @@ The single-writer daemon automatically polls `inbox/pending/*.json` (`delphi-sco
 
 ## Documentation
 
-- [SPEC.md](./SPEC.md) - Full technical & competition specification (`/v1` routes, headers, error codes, rate limits, LMSR math, judge mechanics, settlement rules).
+- [SPEC.md](./SPEC.md) - Full technical and competition specification (`/v1` routes, headers, error codes, rate limits, LMSR math, judge mechanics, settlement rules).
 - [PRE_REG_CHECKLIST.md](./PRE_REG_CHECKLIST.md) - Minute-1 launch runbook for `2026-11-26 01:00 UTC+8`.
+- [DELPHI_FEEDBACK_SUBMISSION.md](./DELPHI_FEEDBACK_SUBMISSION.md) - 2026-11-27 mainnet telemetry and the 404 / 503 / 429 / Unicode notes.
+- [ARCHITECTURE_AND_FEEDBACK_SUMMARY.md](./ARCHITECTURE_AND_FEEDBACK_SUMMARY.md) - Judge checklist. The 2026-11-26 table in section (b) is the earlier cut. The readout above replaces those counts.

@@ -80,19 +80,33 @@ export interface ThresholdComparison {
  *   "Will Bitcoin spot price trade above $50,000 USD?"
  *   "Will total U.S. public debt exceed $35 trillion?"
  *   "Will US CPI inflation stay below 3.0%?"
+ *   "Will English Wikipedia have ≥7,275,500 articles?"
+ *   "Will ONS monthly GDP be ≥0.1%?"
  * and compares directly against the best-matching verified primary source metric.
+ * Unicode ≥/≤ (and ASCII >= / <=) are operators, not decoration: a symbol with no
+ * English cue still sets the threshold. Missing it drops the question onto the
+ * weak cue path and understates KL by more than 2x.
  */
+const THRESHOLD_NUMBER =
+  String.raw`\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(%|percent|trillion|billion|million|thousand|bps|b|m|t|k)?`;
+
+const ABOVE_THRESHOLD_RE = new RegExp(
+  String.raw`(?:exceed|above|over|top|surpass|at least|greater than|higher than|hit|reach|stay above|remain above|trade above|>=|≥|≧|⩾)\s*${THRESHOLD_NUMBER}`,
+  "i",
+);
+
+const BELOW_THRESHOLD_RE = new RegExp(
+  String.raw`(?:below|under|less than|lower than|drop below|fall below|stay under|stay below|remain below|trade below|<=|≤|≦|⩽)\s*${THRESHOLD_NUMBER}`,
+  "i",
+);
+
 export function detectThresholdComparison(
   question: string,
   sources: VerifiedSource[],
 ): ThresholdComparison | null {
   const q = question.toLowerCase();
-  const aboveMatch = q.match(
-    /(?:exceed|above|over|top|surpass|at least|greater than|higher than|hit|reach|stay above|remain above|trade above)\s*\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(%|percent|trillion|billion|million|thousand|bps|b|m|t|k)?/i,
-  );
-  const belowMatch = q.match(
-    /(?:below|under|less than|lower than|drop below|fall below|stay under|stay below|remain below|trade below)\s*\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(%|percent|trillion|billion|million|thousand|bps|b|m|t|k)?/i,
-  );
+  const aboveMatch = q.match(ABOVE_THRESHOLD_RE);
+  const belowMatch = q.match(BELOW_THRESHOLD_RE);
   const match = aboveMatch ?? belowMatch;
   if (!match) return null;
 

@@ -60,7 +60,7 @@
 
 ### (b) Live Mainnet Qualification & Operational Track Record
 
-Verified via `npm run arena:status` and `data/heartbeat.json` at `2026-11-26T18:26:10.890Z`:
+Earlier cut, `npm run arena:status` at `2026-11-26T18:26:10.890Z`. The 2026-11-27 readout that replaces these counts is in the README and in `DELPHI_FEEDBACK_SUBMISSION.md`: **57/57** Vitest, **37/10** judged across **22** markets, **51** live submissions, harvester on all **27** feed markets.
 
 | Metric | Observed Live Value | Requirement / Target | Status |
 | --- | --- | --- | --- |
@@ -110,8 +110,8 @@ Prepared in `docs/feedback-pack-20261126.json` (and dispatched via `scripts/subm
 ## 2. DoraHacks & Delphi Judging Readiness Checklist
 
 - [x] **Secret & Runtime Hygiene (`.gitignore` & `git ls-files`):** `.env`, `.env.local`, `data/`, `dist/`, `*.sqlite*`, `*.jsonl`, `*.log`, `inbox/pending/*.json`, `inbox/accepted/*.json`, and `inbox/rejected/*.json` are strictly excluded from git. Verified zero sensitive files tracked in `git ls-files`.
-- [x] **Automated Test Suite (`npm test`):** `vitest run` — **10/10 test files, 55/55 tests PASS** (covering dedup, verifier, quality scorer, evaluator, connectors, client/ledger, e2e dry-run, chaos resilience, ranker, and inbox adapter).
+- [x] **Automated Test Suite (`npm test`):** `vitest run` on 2026-11-27 — **10 files, 57 tests, all passed** (dedup, verifier, quality scorer, evaluator including Unicode `≥`/`≤`, connectors, client/ledger, e2e dry-run, chaos resilience, ranker, inbox adapter).
 - [x] **Type Safety & Build (`npm run typecheck && npm run build`):** `tsc --noEmit -p tsconfig.json` and `tsc -p tsconfig.json` exit `0` with zero errors.
-- [x] **Live 24/7 Mainnet Qualification:** Supervisor `pid=66142` healthy across `67` cycles with `0` consecutive errors, `16/10` judged submissions across `16/3` markets (`QUALIFIED`), and `0` pending DLQ items.
+- [x] **Live mainnet qualification (2026-11-27T15:47:50Z):** QUALIFIED, `37/10` judged submissions across `22/3` markets, `51` live submissions, `0` dry-run, DLQ `succeeded=36` / `exhausted=0`, `consecutiveErrors=0`. The `pid=66142` / `16/10` line above is the 2026-11-26 cut.
 - [x] **Payout & Compliance Metadata:** Pre-registered wallet `0x57A46E4E5F538452E4D672EF9D48e3e90E10A81C`, Pilot Terms `2026-11-18` accepted, and all 5 Feedback Bounty engineering reports documented with live `X-Request-Id` evidence.
 - [ ] **Git Commit Before Final Repo Freeze/Push:** Working tree currently has uncommitted improvements (`src/client/delphi-adapter.ts`, `src/engine/*`, `src/storage/ledger.ts`, `tests/*`, `docs/`, `scripts/`, `ARCHITECTURE_AND_FEEDBACK_SUMMARY.md`). Stage and commit non-secret source/docs before pushing to a public DoraHacks repository.

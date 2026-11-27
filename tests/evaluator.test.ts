@@ -372,3 +372,92 @@ describe("Calibrated LMSR belief-shift evaluator & structured evidence composer"
     expect(counterCueEval.direction).toBe("NO");
   });
 });
+
+describe("Unicode threshold operators ≥ / ≤", () => {
+  function countSource(label: string, value: string, numericValue: number, unit: string): VerifiedSource {
+    const sentence = `${label} stood at ${value} on 2026-11-24.`;
+    return {
+      ...sampleSource,
+      title: label,
+      normalizedText: sentence,
+      verifiedQuotes: [sentence],
+      structuredMetrics: [
+        { label, value, numericValue, unit, date: "2026-11-24" },
+      ],
+      authorityScore: 0.9,
+      relevanceScore: 0.8,
+    };
+  }
+
+  function market(question: string): CompetitionMarket {
+    return { ...sampleMarket, question, raw: { ...sampleMarket.raw, question } };
+  }
+
+  const evalOpts = {
+    minKlNats: 0.015,
+    minProbShift: 0.05,
+    minYesOdds: 0.15,
+    maxYesOdds: 0.85,
+  };
+
+  it("parses Wikipedia ≥7,275,500 and ONS ≥0.1% / ≤0.1% including ASCII >= <=", () => {
+    const wiki = detectThresholdComparison(
+      "Will English Wikipedia have ≥7,275,500 articles by 30 November 2026?",
+      [countSource("English Wikipedia articles", "7,410,200", 7_410_200, "count")],
+    );
+    expect(wiki).not.toBeNull();
+    expect(wiki!.operator).toBe("above");
+    expect(wiki!.threshold).toBe(7_275_500);
+    expect(wiki!.observed).toBe(7_410_200);
+    expect(wiki!.supportsYes).toBe(true);
+
+    const onsYes = detectThresholdComparison(
+      "Will ONS monthly GDP growth be ≥0.1% in October 2026?",
+      [countSource("ONS monthly GDP", "0.40%", 0.4, "%")],
+    );
+    expect(onsYes).not.toBeNull();
+    expect(onsYes!.operator).toBe("above");
+    expect(onsYes!.threshold).toBeCloseTo(0.1);
+    expect(onsYes!.unit).toBe("%");
+    expect(onsYes!.supportsYes).toBe(true);
+
+    const onsNo = detectThresholdComparison(
+      "Will ONS monthly GDP growth be ≤0.1% in October 2026?",
+      [countSource("ONS monthly GDP", "0.40%", 0.4, "%")],
+    );
+    expect(onsNo).not.toBeNull();
+    expect(onsNo!.operator).toBe("below");
+    expect(onsNo!.supportsYes).toBe(false);
+
+    const ascii = detectThresholdComparison(
+      "Will English Wikipedia have >=7,275,500 articles?",
+      [countSource("English Wikipedia articles", "7,410,200", 7_410_200, "count")],
+    );
+    expect(ascii!.operator).toBe("above");
+    expect(ascii!.threshold).toBe(7_275_500);
+
+    const asciiBelow = detectThresholdComparison(
+      "Will ONS monthly GDP growth be <=0.1%?",
+      [countSource("ONS monthly GDP", "0.40%", 0.4, "%")],
+    );
+    expect(asciiBelow!.operator).toBe("below");
+    expect(asciiBelow!.supportsYes).toBe(false);
+  });
+
+  it("keeps KL more than 2x the cue-only path when the only operator is Unicode ≥", () => {
+    const source = countSource("ONS monthly GDP", "0.40%", 0.4, "%");
+    const withSymbol = evaluateDeterministicBeliefShift({
+      market: market("Will ONS monthly GDP growth be ≥0.1% in October 2026?"),
+      sources: [source],
+      ...evalOpts,
+    });
+    const withoutSymbol = evaluateDeterministicBeliefShift({
+      market: market("Will ONS monthly GDP growth print in October 2026?"),
+      sources: [source],
+      ...evalOpts,
+    });
+    expect(withSymbol.direction).toBe("YES");
+    expect(withSymbol.klDivergenceNats).toBeGreaterThan(withoutSymbol.klDivergenceNats * 2);
+    expect(withSymbol.rationale).toContain("market threshold");
+  });
+});
